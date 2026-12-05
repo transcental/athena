@@ -105,7 +105,8 @@ def collect_usage():
         rep = report.get("report") or {}
         if report.get("sourceLabel") != "Claude" or rep.get("status") != "available":
             continue
-        windows = [{"id": w.get("id"), "label": w.get("shortLabel") or w.get("label") or "",
+        labels = {"five_hour": "5h", "weekly": "week"}
+        windows = [{"id": w.get("id"), "label": labels.get(w.get("id")) or w.get("shortLabel") or w.get("label") or "",
                     "usedPct": w.get("usedPct"), "resetsAt": w.get("resetsAt")}
                    for w in rep.get("windows") or [] if w.get("summary") and w.get("usedPct") is not None]
         return {"source": "paseo", "plan": rep.get("planLabel") or "", "windows": windows}

@@ -487,7 +487,8 @@ class HomeActivity : Activity() {
 
     private fun formatDuration(s: Long) = when {
         s < 3600 -> "${s / 60}m"
-        else -> "${s / 3600}h ${(s % 3600) / 60}m"
+        s < 48 * 3600 -> "${s / 3600}h ${(s % 3600) / 60}m"
+        else -> "${s / 86400}d"
     }
 
     private fun conditionName(c: String) = when (c) {
