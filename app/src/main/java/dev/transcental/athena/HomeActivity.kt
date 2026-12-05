@@ -6,7 +6,6 @@ import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -77,14 +76,6 @@ class HomeActivity : Activity() {
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
-        // Darkens the corner behind the clock; fades to nothing before the scrim view's edges
-        findViewById<View>(R.id.scrim).background = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0x8C000000.toInt(), 0x47000000, 0x00000000),
-        ).apply {
-            gradientType = GradientDrawable.RADIAL_GRADIENT
-            gradientRadius = 660f
-            setGradientCenter(0f, 1f)
-        }
         setupGestures()
 
         net.scheduleWithFixedDelay({ safely("data tick") { dataTick() } }, 0, 20, TimeUnit.SECONDS)
@@ -210,7 +201,7 @@ class HomeActivity : Activity() {
         incoming.alpha = 0f
         incoming.bringToFront()
         // Keep the overlay and other layers above the photos
-        listOf(R.id.scrim, R.id.empty, R.id.overlay, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
+        listOf(R.id.empty, R.id.overlay, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
@@ -265,7 +256,7 @@ class HomeActivity : Activity() {
 
         text(R.id.date, now.format(shortDate))
         text(R.id.time, now.format(timeFmt))
-        showZoneLabel(R.id.zoneFlag, R.id.zoneLabel)
+        text(R.id.zoneLabel, config.zoneLabel.uppercase(Locale.UK))
         text(R.id.zoneTime, there.format(timeFmt) + if (there.toLocalDate() != now.toLocalDate()) " " + there.format(dayFmt) else "")
         text(R.id.outside, outside)
 
@@ -314,7 +305,7 @@ class HomeActivity : Activity() {
     private fun renderDashboard(now: ZonedDateTime, there: ZonedDateTime) {
         text(R.id.dashTime, now.format(timeFmt))
         text(R.id.dashDate, now.format(longDate))
-        showZoneLabel(R.id.dashZoneFlag, R.id.dashZoneLabel)
+        text(R.id.dashZoneLabel, config.zoneLabel.uppercase(Locale.UK))
         text(R.id.dashZoneTime, there.format(timeFmt))
         val diffH = Duration.ofSeconds((there.offset.totalSeconds - now.offset.totalSeconds).toLong()).toMinutes() / 60.0
         val diff = (if (diffH >= 0) "+" else "−") + formatHours(abs(diffH))
@@ -470,24 +461,6 @@ class HomeActivity : Activity() {
     }
 
     // ---- Helpers ---------------------------------------------------------------------
-
-    /** The second zone's flag if one is configured, otherwise its text label. */
-    private fun showZoneLabel(flagId: Int, labelId: Int) {
-        val flag = findViewById<ImageView>(flagId)
-        val res = when (config.zoneFlag) {
-            "colour" -> R.drawable.flag_uk_colour
-            else -> 0
-        }
-        if (res != 0) {
-            if (flag.tag != res) { flag.setImageResource(res); flag.tag = res }
-            flag.visibility = View.VISIBLE
-            findViewById<View>(labelId).visibility = View.GONE
-        } else {
-            flag.visibility = View.GONE
-            findViewById<View>(labelId).visibility = View.VISIBLE
-            text(labelId, config.zoneLabel.uppercase(Locale.UK))
-        }
-    }
 
     private fun text(id: Int, value: String) {
         val v = findViewById<TextView>(id)

@@ -31,20 +31,19 @@
         android:textSize="28sp"
         android:visibility="gone" />
 
-    <View
-        android:id="@+id/scrim"
-        android:layout_width="960dp"
-        android:layout_height="680dp"
-        android:layout_gravity="bottom|start" />
-
     <LinearLayout
         android:id="@+id/overlay"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|start"
-        android:layout_marginBottom="44dp"
-        android:layout_marginStart="48dp"
-        android:orientation="vertical">
+        android:layout_marginBottom="32dp"
+        android:layout_marginStart="32dp"
+        android:background="@drawable/overlay_panel"
+        android:orientation="vertical"
+        android:paddingBottom="18dp"
+        android:paddingEnd="30dp"
+        android:paddingStart="28dp"
+        android:paddingTop="18dp">
 
         <TextView
             android:id="@+id/date"
@@ -52,7 +51,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:alpha="0.85"
-            android:textSize="32sp" />
+            android:textSize="26sp" />
 
         <TextView
             android:id="@+id/time"
@@ -60,7 +59,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:textSize="128sp" />
+            android:textSize="100sp" />
 
         <LinearLayout
             android:layout_width="wrap_content"
@@ -68,14 +67,6 @@
             android:layout_marginTop="12dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
-
-            <!-- Second time zone: a flag (display.zoneFlag) or a text label -->
-            <ImageView
-                android:id="@+id/zoneFlag"
-                android:layout_width="60dp"
-                android:layout_height="30dp"
-                android:layout_marginEnd="16dp"
-                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/zoneLabel"
@@ -85,22 +76,22 @@
                 android:layout_marginEnd="12dp"
                 android:alpha="0.7"
                 android:letterSpacing="0.08"
-                android:textSize="28sp" />
+                android:textSize="22sp" />
 
             <TextView
                 android:id="@+id/zoneTime"
                 style="@style/Overlay"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textSize="64sp" />
+                android:textSize="48sp" />
 
             <TextView
                 android:id="@+id/outside"
                 style="@style/Overlay"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="40dp"
-                android:textSize="64sp" />
+                android:layout_marginStart="32dp"
+                android:textSize="48sp" />
         </LinearLayout>
     </LinearLayout>
 

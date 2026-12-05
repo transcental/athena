@@ -22,7 +22,6 @@
     "slideSeconds": 45,
     "zone": "Europe/London",
     "zoneLabel": "UK",
-    "zoneFlag": "colour",
     "nightStart": "23:00",
     "nightEnd": "07:00",
     "dashboardSeconds": 60,

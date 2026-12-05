@@ -24,8 +24,6 @@ data class Config(
     val slideSeconds: Int,
     val zoneId: String,
     val zoneLabel: String,
-    /** "colour" shows the UK flag for the second zone instead of zoneLabel. */
-    val zoneFlag: String,
     val nightStart: LocalTime,
     val nightEnd: LocalTime,
     val dashboardSeconds: Int,
@@ -62,7 +60,6 @@ data class Config(
                 slideSeconds = display.optInt("slideSeconds", 45).coerceIn(10, 600),
                 zoneId = display.optString("zone", "Europe/London"),
                 zoneLabel = display.optString("zoneLabel", "UK"),
-                zoneFlag = display.optString("zoneFlag", ""),
                 nightStart = LocalTime.parse(display.optString("nightStart", "23:00")),
                 nightEnd = LocalTime.parse(display.optString("nightEnd", "07:00")),
                 dashboardSeconds = display.optInt("dashboardSeconds", 60).coerceIn(10, 600),
