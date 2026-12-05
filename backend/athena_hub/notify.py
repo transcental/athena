@@ -1,4 +1,4 @@
-"""Short alerts to Amber through ntfy. Never includes tokens, codes or user content."""
+"""Short alerts to Amber through ntfy. Built from server-side values only: no tokens, codes or user-entered text."""
 import logging
 
 import httpx

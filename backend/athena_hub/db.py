@@ -43,6 +43,8 @@ MIGRATIONS = [
         id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor_client_id TEXT, action TEXT NOT NULL, target TEXT
     );
     """,
+    # Which frame's code a visitor session came from, for the per-frame visitor budget
+    "ALTER TABLE clients ADD COLUMN issued_by TEXT;",
 ]
 
 

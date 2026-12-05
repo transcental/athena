@@ -1,7 +1,7 @@
 """HTTP API for phones, visitors, the frame, the Quick Share receiver and the feedback agent."""
 import asyncio
 import hashlib
-import io
+import ipaddress
 import json
 import logging
 import re
@@ -15,9 +15,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from . import auth, db, images, immich
@@ -30,18 +31,83 @@ TOKEN_RE = re.compile(r"ath_[a-z]+_[A-Za-z0-9_-]+")
 
 
 class Redact(logging.Filter):
-    """Backstop: never let a token reach the logs."""
+    """Backstop: never let a token reach the logs. Attached to handlers, so it sees every record."""
 
     def filter(self, record):
-        record.msg = TOKEN_RE.sub("ath_[redacted]", str(record.msg))
+        record.msg, record.args = TOKEN_RE.sub("ath_[redacted]", record.getMessage()), None
+        if record.exc_text:
+            record.exc_text = TOKEN_RE.sub("ath_[redacted]", record.exc_text)
         return True
+
+
+# Request body caps, enforced before routing (so before auth and before anything is parsed)
+BODY_CAPS = {"/v1/photos": 41 * 1024 * 1024, "/v1/feedback": 6 * 1024 * 1024, "/v1/me/calendar-snapshot": 512 * 1024}
+DEFAULT_BODY_CAP = 64 * 1024
+
+
+class BodyCap:
+    """Rejects bodies over the cap for their path, by Content-Length and while streaming."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        cap = BODY_CAPS.get(scope["path"], DEFAULT_BODY_CAP)
+        length = dict(scope.get("headers") or []).get(b"content-length")
+        if length is not None and (not length.isdigit() or int(length) > cap):
+            return await self._reject(send)
+        seen = 0
+
+        async def capped_receive():
+            nonlocal seen
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > cap:
+                    raise BodyTooLarge()
+            return message
+
+        try:
+            await self.app(scope, capped_receive, send)
+        except BodyTooLarge:
+            await self._reject(send)
+
+    @staticmethod
+    async def _reject(send):
+        try:
+            await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+            await send({"type": "http.response.body", "body": b'{"detail":"too_large"}'})
+        except Exception:
+            pass
+
+
+class BodyTooLarge(Exception):
+    pass
+
+
+def ip_key(request: Request) -> str:
+    """Rate-limit key: the client address, or its /64 for IPv6 (one home or phone gets a whole /64)."""
+    host = request.client.host if request.client else "?"
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.version == 6:
+            return str(ipaddress.ip_network(f"{host}/64", strict=False))
+    except ValueError:
+        pass
+    return host
+
+
+def clean_name(value: str, limit: int) -> str:
+    return "".join(ch for ch in value if ch.isprintable()).strip()[:limit] or "?"
 
 
 class PairRequest(BaseModel):
     code: str = Field(max_length=20)
     deviceName: str = Field(min_length=1, max_length=60)
     personName: str = Field(min_length=1, max_length=40)
-    platform: str = Field(default="", max_length=20)
+    platform: str = Field(default="", pattern="^(ios|android|web|)$")
     appVersion: str = Field(default="", max_length=20)
 
 
@@ -66,7 +132,7 @@ class SnapshotEvent(BaseModel):
     allDay: bool
     start: str = Field(max_length=40)
     end: str = Field(max_length=40)
-    title: str | None = Field(default=None, max_length=200)
+    title: str | None = Field(default=None, max_length=2000)
 
 
 class Snapshot(BaseModel):
@@ -85,22 +151,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     inbox_cond = asyncio.Condition()
     long_polls: dict[str, asyncio.Event] = {}
     uploading: set[str] = set()
-    decode_slots = asyncio.Semaphore(2)
-    attempts_by_ip: dict[str, deque] = defaultdict(deque)
+    # One full-size decode at a time keeps peak memory to a single photo
+    decode_slots = asyncio.Semaphore(1)
+    failures_by_ip: dict[str, deque] = defaultdict(deque)
+    all_failures: deque = deque()
+    sending_feedback: set[str] = set()
     stop = asyncio.Event()
 
     @asynccontextmanager
     async def lifespan(app):
         for d in dirs.values():
             d.mkdir(parents=True, exist_ok=True)
+        # Leftovers from a crash: partial uploads, with EXIF and GPS
+        for f in dirs["tmp"].iterdir():
+            f.unlink(missing_ok=True)
+        for h in logging.getLogger().handlers + logging.getLogger("uvicorn.error").handlers:
+            h.addFilter(Redact())
         db.migrate(db_path)
         task = asyncio.create_task(immich.worker(settings, db_path, stop))
         yield
         stop.set()
+        async with inbox_cond:
+            inbox_cond.notify_all()
         await task
 
     app = FastAPI(title="athena-hub", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    logging.getLogger("athena").addFilter(Redact())
+    app.add_middleware(BodyCap)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        # Never echo the submitted values back (they can be calendar titles or feedback)
+        return JSONResponse({"detail": "invalid_request"}, status_code=422)
 
     def conn():
         return db.connect(db_path)
@@ -128,28 +209,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return client
         return dependency
 
-    def limit_ip(request: Request, per_hour: int = 10):
-        ip = request.client.host if request.client else "?"
-        q = attempts_by_ip[ip]
-        cutoff = time.monotonic() - 3600
+    def prune(q: deque, window: float) -> None:
+        cutoff = time.monotonic() - window
         while q and q[0] < cutoff:
             q.popleft()
-        if len(q) >= per_hour:
-            raise HTTPException(429, "rate_limited")
-        q.append(time.monotonic())
 
-    def use_code(c, code: str) -> str:
-        """Checks a pairing code and returns the frame client that issued it. Failures all look the same."""
+    def check_guessing(request: Request) -> None:
+        """Wrong codes are limited per address (10/h) and overall (50 per 10 min, then a 60 s pause)."""
+        key = ip_key(request)
+        q = failures_by_ip.get(key)
+        if q is not None:
+            prune(q, 3600)
+            if not q:
+                del failures_by_ip[key]
+            elif len(q) >= 10:
+                raise HTTPException(429, "rate_limited")
+        prune(all_failures, 600)
+        if len(all_failures) >= 50 and time.monotonic() - all_failures[-1] < 60:
+            raise HTTPException(429, "rate_limited")
+
+    def record_failure(request: Request) -> None:
+        failures_by_ip[ip_key(request)].append(time.monotonic())
+        all_failures.append(time.monotonic())
+        if len(failures_by_ip) > 10_000:
+            failures_by_ip.clear()
+
+    def redeem_code(c, code: str) -> str:
+        """Uses up a pairing code (once, for either flow) and returns the frame that issued it. Failures all look the same."""
         h = auth.sha256(auth.normalise_code(code))
-        row = c.execute("SELECT * FROM pairing_codes WHERE code_sha256 = ?", (h,)).fetchone()
-        if row is None or row["used_at"] or row["failed_attempts"] >= 5 or datetime.fromisoformat(row["expires_at"]) < auth.now():
+        row = c.execute("SELECT pc.frame_client_id FROM pairing_codes pc JOIN clients f ON f.id = pc.frame_client_id"
+                        " WHERE pc.code_sha256 = ? AND pc.used_at IS NULL AND pc.expires_at > ? AND f.revoked_at IS NULL",
+                        (h, auth.iso(auth.now()))).fetchone()
+        if row is None or c.execute("UPDATE pairing_codes SET used_at = ? WHERE code_sha256 = ? AND used_at IS NULL",
+                                    (auth.iso(auth.now()), h)).rowcount != 1:
             raise HTTPException(400, "invalid_code")
         return row["frame_client_id"]
-
-    def fail_live_codes(c):
-        # A wrong guess counts against every live code, so guessing burns them quickly
-        c.execute("UPDATE pairing_codes SET failed_attempts = failed_attempts + 1 WHERE used_at IS NULL AND expires_at > ?",
-                  (auth.iso(auth.now()),))
 
     # ---- Public ---------------------------------------------------------------------
 
@@ -157,8 +251,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def healthz():
         with db.closing(conn()) as c:
             pending = c.execute("SELECT count(*), min(received_at) FROM photos WHERE immich_status = 'pending'").fetchone()
+            failed = c.execute("SELECT count(*) FROM photos WHERE immich_status = 'failed'").fetchone()[0]
         oldest = int((auth.now() - datetime.fromisoformat(pending[1])).total_seconds() // 60) if pending[1] else 0
-        return {"ok": True, "pendingImmich": pending[0], "oldestPendingMinutes": oldest}
+        return {"ok": True, "pendingImmich": pending[0], "failedImmich": failed, "oldestPendingMinutes": oldest}
 
     @app.get("/p")
     def visitor_page():
@@ -173,37 +268,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/pair", status_code=201)
     async def pair(body: PairRequest, request: Request):
-        limit_ip(request)
+        check_guessing(request)
         with db.closing(conn()) as c:
             try:
                 with db.transaction(c):
-                    frame_id = use_code(c, body.code)
-                    c.execute("UPDATE pairing_codes SET used_at = ? WHERE code_sha256 = ?",
-                              (auth.iso(auth.now()), auth.sha256(auth.normalise_code(body.code))))
-                    person_id = auth.create_person(c, body.personName.strip())
-                    client_id, token = auth.create_client(c, "phone", body.deviceName.strip(), person_id, body.platform, body.appVersion)
+                    frame_id = redeem_code(c, body.code)
+                    person_id = auth.create_person(c, clean_name(body.personName, 40))
+                    client_id, token = auth.create_client(c, "phone", clean_name(body.deviceName, 60), person_id, body.platform,
+                                                          clean_name(body.appVersion, 20))
                     auth.audit(c, frame_id, "pair", client_id)
                     person = c.execute("SELECT id, name, colour FROM people WHERE id = ?", (person_id,)).fetchone()
             except HTTPException:
-                with db.transaction(c):
-                    fail_live_codes(c)
+                record_failure(request)
                 raise
-        await alert(settings, "athena: new phone paired", f"{body.personName.strip()} ({body.deviceName.strip()}) joined. Revoke with the admin CLI if that wasn't expected.")
+        await alert(settings, "athena: new phone paired",
+                    f"New {body.platform or 'phone'} client {client_id} paired. Revoke: python -m athena_hub.admin revoke {client_id}")
         return {"token": token, "clientId": client_id, "person": dict(person)}
 
     @app.post("/v1/web/session", status_code=201)
     async def web_session(body: CodeRequest, request: Request):
-        limit_ip(request)
+        check_guessing(request)
         with db.closing(conn()) as c:
             try:
                 with db.transaction(c):
-                    frame_id = use_code(c, body.code)
+                    frame_id = redeem_code(c, body.code)
                     client_id, token = auth.create_client(c, "web", "Visitor", expires_in=timedelta(hours=24), uploads_left=settings.web_uploads)
+                    c.execute("UPDATE clients SET issued_by = ? WHERE id = ?", (frame_id, client_id))
                     auth.audit(c, frame_id, "web_session", client_id)
                     expires = c.execute("SELECT expires_at FROM clients WHERE id = ?", (client_id,)).fetchone()[0]
             except HTTPException:
-                with db.transaction(c):
-                    fail_live_codes(c)
+                record_failure(request)
                 raise
         await alert(settings, "athena: visitor upload session", "Someone opened the visitor upload page with the frame's code.")
         return {"token": token, "expiresAt": expires}
@@ -220,9 +314,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def update_me(body: MeUpdate, client=Depends(require("me"))):
         with db.closing(conn()) as c, db.transaction(c):
             if body.deviceName:
-                c.execute("UPDATE clients SET name = ? WHERE id = ?", (body.deviceName.strip(), client["id"]))
+                c.execute("UPDATE clients SET name = ? WHERE id = ?", (clean_name(body.deviceName, 60), client["id"]))
             if body.personName and client["person_id"]:
-                c.execute("UPDATE people SET name = ? WHERE id = ?", (body.personName.strip(), client["person_id"]))
+                c.execute("UPDATE people SET name = ? WHERE id = ?", (clean_name(body.personName, 40), client["person_id"]))
         return me(client)
 
     @app.delete("/v1/me", status_code=204)
@@ -245,9 +339,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return dict(row)
             today = c.execute("SELECT count(*) FROM photos WHERE client_id = ? AND received_at > ?",
                               (cid, auth.iso(auth.now() - timedelta(days=1)))).fetchone()[0]
-        if today >= settings.photos_per_day or (client["uploads_left"] is not None and client["uploads_left"] <= 0):
+            web_today = 0
+            if client["kind"] == "web":
+                # All visitors together get a daily budget per frame
+                web_today = c.execute("SELECT count(*) FROM photos p JOIN clients cl ON cl.id = p.client_id WHERE cl.kind = 'web'"
+                                      " AND cl.issued_by = ? AND p.received_at > ?",
+                                      (client["issued_by"], auth.iso(auth.now() - timedelta(days=1)))).fetchone()[0]
+        if (today >= settings.photos_per_day or web_today >= settings.web_photos_per_day
+                or (client["uploads_left"] is not None and client["uploads_left"] <= 0)):
             raise HTTPException(429, "daily_limit")
-        if shutil.disk_usage(data).free < settings.min_free_bytes:
+        floor = settings.min_free_bytes * (2 if client["kind"] == "web" else 1)
+        if shutil.disk_usage(data).free < floor:
             raise HTTPException(507, "low_disk")
         if cid in uploading:
             raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "2"})
@@ -270,27 +372,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with decode_slots:
                 try:
                     jpeg, taken = await run_in_threadpool(images.display_copy, tmp)
-                except Image.DecompressionBombError:
+                except (images.TooManyPixels, Image.DecompressionBombError, Image.DecompressionBombWarning):
                     raise HTTPException(422, "too_many_pixels")
                 except Exception:
                     raise HTTPException(422, "unreadable_image")
             photo_id = "p_" + secrets.token_hex(8)
             original = dirs["originals"] / f"{photo_id}.{images.EXTENSIONS[mime]}"
-            tmp.rename(original)
+            display = None
             source = {"receiver": "quickshare", "web": "web"}.get(client["kind"], "app")
-            async with inbox_cond:
-                with db.closing(conn()) as c, db.transaction(c):
-                    last = c.execute("SELECT coalesce(max(seq), 0) FROM photos").fetchone()[0]
-                    seq = max(int(time.time() * 1000), last + 1)
-                    display = dirs["display"] / f"{seq}.jpg"
-                    display.write_bytes(jpeg)
-                    c.execute("INSERT INTO photos (id, seq, sha1, client_id, person_id, source, mime, bytes, received_at, taken_at,"
-                              " idempotency_key, original_path, display_path, immich_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
-                              (photo_id, seq, sha1.hexdigest(), cid, client["person_id"], source, mime, size, auth.iso(auth.now()), taken,
-                               idempotency_key, str(original), str(display)))
-                    if client["uploads_left"] is not None:
-                        c.execute("UPDATE clients SET uploads_left = uploads_left - 1 WHERE id = ?", (cid,))
-                inbox_cond.notify_all()
+            try:
+                tmp.rename(original)
+                async with inbox_cond:
+                    with db.closing(conn()) as c, db.transaction(c):
+                        last = c.execute("SELECT coalesce(max(seq), 0) FROM photos").fetchone()[0]
+                        seq = max(int(time.time() * 1000), last + 1)
+                        display = dirs["display"] / f"{seq}.jpg"
+                        display.write_bytes(jpeg)
+                        c.execute("INSERT INTO photos (id, seq, sha1, client_id, person_id, source, mime, bytes, received_at, taken_at,"
+                                  " idempotency_key, original_path, display_path, immich_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
+                                  (photo_id, seq, sha1.hexdigest(), cid, client["person_id"], source, mime, size, auth.iso(auth.now()), taken,
+                                   idempotency_key, str(original), str(display)))
+                        if client["uploads_left"] is not None:
+                            c.execute("UPDATE clients SET uploads_left = uploads_left - 1 WHERE id = ?", (cid,))
+                    inbox_cond.notify_all()
+            except BaseException:
+                original.unlink(missing_ok=True)
+                if display is not None:
+                    display.unlink(missing_ok=True)
+                raise
             return {"id": photo_id, "seq": seq, "sha1": sha1.hexdigest()}
         finally:
             uploading.discard(cid)
@@ -307,10 +416,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.put("/v1/me/calendar-snapshot", status_code=204)
     async def put_snapshot(request: Request, client=Depends(require("calendar:write"))):
         raw = await request.body()
-        if len(raw) > 512 * 1024:
-            raise HTTPException(413, "too_large")
-        body = Snapshot.model_validate_json(raw)
-        start, end = parse_instant(body.windowStart), parse_instant(body.windowEnd)
+        try:
+            body = Snapshot.model_validate_json(raw)
+            start, end = parse_instant(body.windowStart), parse_instant(body.windowEnd)
+            for ev in body.events:
+                if ev.allDay:
+                    date.fromisoformat(ev.start[:10]), date.fromisoformat(ev.end[:10])
+                else:
+                    parse_instant(ev.start), parse_instant(ev.end)
+        except (ValidationError, ValueError, HTTPException):
+            raise HTTPException(422, "invalid_snapshot")
         if end <= start or end - start > timedelta(days=7, hours=1):
             raise HTTPException(400, "bad_window")
         ids = {cal.id for cal in body.calendars}
@@ -326,7 +441,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if ev.calendarId not in ids:
                     continue
                 cal_row, mode = row_ids[ev.calendarId]
-                title = ev.title if mode == "titles" else None
+                title = ev.title[:200] if (mode == "titles" and ev.title) else None
                 if ev.allDay:
                     c.execute("INSERT INTO events (calendar_id, all_day, start_date, end_date, title) VALUES (?,?,?,?,?)",
                               (cal_row, 1, date.fromisoformat(ev.start[:10]).isoformat(), date.fromisoformat(ev.end[:10]).isoformat(), title))
@@ -349,23 +464,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                               (client["id"], auth.iso(auth.now() - timedelta(days=1)))).fetchone()[0]
         if today >= 10:
             raise HTTPException(429, "daily_limit")
-        fid = "fb_" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz234567") for _ in range(16))
-        shot_path = None
-        if screenshot is not None:
-            raw = await screenshot.read(5 * 1024 * 1024 + 1)
-            if len(raw) > 5 * 1024 * 1024:
-                raise HTTPException(413, "too_large")
-            try:
-                jpeg = await run_in_threadpool(reencode_screenshot, raw)
-            except Exception:
-                raise HTTPException(422, "unreadable_image")
-            shot_path = dirs["feedback"] / f"{fid}.jpg"
-            shot_path.write_bytes(jpeg)
-        with db.closing(conn()) as c:
-            c.execute("INSERT INTO feedback (id, client_id, received_at, platform, app_version, device_label, category, text, screenshot_path)"
-                      " VALUES (?,?,?,?,?,?,?,?,?)", (fid, client["id"], auth.iso(auth.now()), client["platform"], client["app_version"],
-                                                       client["name"], category, text.strip(), str(shot_path) if shot_path else None))
-        return {"id": fid}
+        if client["id"] in sending_feedback:
+            raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "2"})
+        sending_feedback.add(client["id"])
+        try:
+            fid = "fb_" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz234567") for _ in range(16))
+            shot_path = None
+            if screenshot is not None:
+                raw = await screenshot.read(5 * 1024 * 1024 + 1)
+                if len(raw) > 5 * 1024 * 1024:
+                    raise HTTPException(413, "too_large")
+                async with decode_slots:
+                    try:
+                        jpeg = await run_in_threadpool(images.screenshot_copy, raw)
+                    except Exception:
+                        raise HTTPException(422, "unreadable_image")
+                shot_path = dirs["feedback"] / f"{fid}.jpg"
+                shot_path.write_bytes(jpeg)
+            with db.closing(conn()) as c:
+                c.execute("INSERT INTO feedback (id, client_id, received_at, platform, app_version, device_label, category, text, screenshot_path)"
+                          " VALUES (?,?,?,?,?,?,?,?,?)", (fid, client["id"], auth.iso(auth.now()), client["platform"], client["app_version"],
+                                                           client["name"], category, text.strip(), str(shot_path) if shot_path else None))
+            return {"id": fid}
+        finally:
+            sending_feedback.discard(client["id"])
 
     # ---- Frame ----------------------------------------------------------------------
 
@@ -385,6 +507,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # One long-poll per frame: a new request ends the previous one
         if (old := long_polls.get(client["id"])) is not None:
             old.set()
+            async with inbox_cond:
+                inbox_cond.notify_all()
         mine = long_polls[client["id"]] = asyncio.Event()
         deadline = time.monotonic() + settings.inbox_hold_seconds
         try:
@@ -392,8 +516,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 with db.closing(conn()) as c:
                     items = inbox_items(c, after)
                     latest = c.execute("SELECT coalesce(max(seq), 0) FROM photos").fetchone()[0]
-                if items or mine.is_set() or time.monotonic() >= deadline:
-                    return {"seq": max([latest] + [i["seq"] for i in items]), "items": items}
+                if items or mine.is_set() or stop.is_set() or time.monotonic() >= deadline:
+                    # A full page means there is more: resume from its last item, not the latest
+                    seq = items[-1]["seq"] if len(items) == 50 else max([latest] + [i["seq"] for i in items])
+                    return {"seq": seq, "items": items}
                 async with inbox_cond:
                     try:
                         # Re-check every 5 s as well, in case another container took the upload
@@ -437,8 +563,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def frame_calendar(start: str | None = None, end: str | None = None, client=Depends(require("agenda:read"))):
         tz = ZoneInfo(settings.frame_tz)
         today = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
-        w_start = parse_instant(start) if start else today
-        w_end = parse_instant(end) if end else today + timedelta(days=2)
+        try:
+            w_start = parse_instant(start) if start else today
+            w_end = parse_instant(end) if end else today + timedelta(days=2)
+        except (ValueError, HTTPException):
+            raise HTTPException(400, "bad_window")
         stale = auth.iso(auth.now() - timedelta(days=7))
         with db.closing(conn()) as c:
             people = c.execute("SELECT pe.id, pe.name, pe.colour, max(ca.last_synced_at) AS synced FROM calendars ca JOIN people pe ON pe.id = ca.person_id"
@@ -451,7 +580,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 continue
             if r["all_day"]:
                 s, e = date.fromisoformat(r["start_date"]), date.fromisoformat(r["end_date"])
-                if e <= w_start.astimezone(tz).date() or s >= w_end.astimezone(tz).date() + timedelta(days=1):
+                last_day = (w_end - timedelta(microseconds=1)).astimezone(tz).date()
+                if e <= w_start.astimezone(tz).date() or s > last_day:
                     continue
                 events.append({"person": r["person_id"], "start": {"date": s.isoformat()}, "end": {"date": e.isoformat()}, "title": r["title"]})
             else:
@@ -497,15 +627,6 @@ def parse_instant(value: str) -> datetime:
     return dt
 
 
-def reencode_screenshot(raw: bytes) -> bytes:
-    with Image.open(io.BytesIO(raw)) as im:
-        im = im.convert("RGB")
-        im.thumbnail((2000, 2000))
-        out = io.BytesIO()
-        im.save(out, "JPEG", quality=85)
-        return out.getvalue()
-
-
 app = None
 
 
@@ -514,4 +635,4 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     uvicorn.run(create_app(), host="0.0.0.0", port=8000, workers=1, access_log=False, proxy_headers=True,
-                forwarded_allow_ips="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
+                forwarded_allow_ips="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16", timeout_graceful_shutdown=5)

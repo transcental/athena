@@ -37,6 +37,8 @@ async function upload(files) {
 }
 
 $("code").value = decodeURIComponent(location.hash.slice(1));
+// Keep the code out of history and anything the URL gets shared to
+history.replaceState(null, "", location.pathname);
 $("start").addEventListener("click", start);
 $("files").addEventListener("change", (e) => upload([...e.target.files]));
 if (token) showUpload();

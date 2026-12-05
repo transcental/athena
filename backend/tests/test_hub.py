@@ -31,11 +31,35 @@ def test_pairing_code_single_use_and_wrong_code(client, frame_token):
     assert client.post("/v1/pair", json=dict(body, code="ZZZZZZZZ")).status_code == 400
 
 
-def test_wrong_guesses_burn_the_live_code(client, frame_token):
+def test_strangers_cannot_burn_the_live_code(client, frame_token):
     code = client.post("/v1/frame/pairing-codes", headers=bearer(frame_token)).json()["code"]
     for _ in range(5):
         client.post("/v1/pair", json={"code": "WRONG234", "deviceName": "x", "personName": "x"})
-    # The IP limit (10/h) is not hit yet; the code itself is now burnt
+    assert client.post("/v1/pair", json={"code": code, "deviceName": "x", "personName": "x"}).status_code == 201
+
+
+def test_wrong_codes_are_rate_limited_per_address(client, frame_token):
+    for _ in range(10):
+        assert client.post("/v1/web/session", json={"code": "WRONG234"}).status_code == 400
+    assert client.post("/v1/web/session", json={"code": "WRONG234"}).status_code == 429
+
+
+def test_code_is_single_use_across_both_flows(client, frame_token):
+    code = client.post("/v1/frame/pairing-codes", headers=bearer(frame_token)).json()["code"]
+    assert client.post("/v1/web/session", json={"code": code}).status_code == 201
+    assert client.post("/v1/web/session", json={"code": code}).status_code == 400
+    assert client.post("/v1/pair", json={"code": code, "deviceName": "x", "personName": "x"}).status_code == 400
+
+
+def test_revoked_frame_codes_stop_working(client, frame_token, settings):
+    code = client.post("/v1/frame/pairing-codes", headers=bearer(frame_token)).json()["code"]
+    from athena_hub import admin
+    path = Path(settings.data_dir) / "hub.db"
+    with db.closing(db.connect(path)) as c:
+        frame_id = c.execute("SELECT id FROM clients WHERE kind = 'frame'").fetchone()[0]
+    import os
+    os.environ["ATHENA_DATA_DIR"] = str(settings.data_dir)
+    assert admin.main(["revoke", frame_id]) == 0
     assert client.post("/v1/pair", json={"code": code, "deviceName": "x", "personName": "x"}).status_code == 400
 
 
@@ -221,3 +245,103 @@ def test_immich_failure_backs_off(client, frame_token, settings):
     with db.closing(db.connect(path)) as c:
         row = c.execute("SELECT immich_status, attempts, last_error, next_attempt_at FROM photos").fetchone()
     assert row["immich_status"] == "pending" and row["attempts"] == 1 and row["last_error"] == "503" and row["next_attempt_at"]
+
+
+def test_body_caps_apply_before_auth(client):
+    assert client.post("/v1/pair", content=b"x" * (70 * 1024), headers={"Content-Type": "application/json"}).status_code == 413
+    assert client.post("/v1/feedback", content=b"x" * (7 * 1024 * 1024)).status_code == 413
+
+
+def test_pixel_bomb_png_rejected(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    out = io.BytesIO()
+    Image.new("1", (9000, 9000)).save(out, "PNG")  # 81 MP but tiny on disk
+    assert len(out.getvalue()) < 2_000_000
+    assert client.post("/v1/photos", content=out.getvalue(), headers=bearer(phone)).json()["detail"] == "too_many_pixels"
+
+
+def test_display_copy_has_no_metadata(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    out = io.BytesIO()
+    exif = Image.Exif()
+    exif[0x8825] = {1: "N"}  # a GPS IFD
+    Image.new("RGB", (1600, 1200), (1, 2, 3)).save(out, "JPEG", exif=exif.tobytes(), comment=b"secret comment")
+    seq = client.post("/v1/photos", content=out.getvalue(), headers=bearer(phone)).json()["seq"]
+    body = client.get(f"/v1/frame/photos/{seq}.jpg", headers=bearer(frame_token)).content
+    assert b"secret comment" not in body and b"Exif" not in body
+
+
+def test_heic_with_orientation_is_upright_once(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    out = io.BytesIO()
+    Image.new("RGB", (1600, 1200), (10, 120, 200)).save(out, "HEIF", exif=exif.tobytes())
+    seq = client.post("/v1/photos", content=out.getvalue(), headers=bearer(phone)).json()["seq"]
+    with Image.open(io.BytesIO(client.get(f"/v1/frame/photos/{seq}.jpg", headers=bearer(frame_token)).content)) as im:
+        assert im.size[1] > im.size[0]
+
+
+def test_invalid_snapshot_does_not_echo_titles(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    bad = {"windowStart": "2026-12-05T00:00:00", "windowEnd": "nope", "calendars": [{"id": "a", "name": "W", "mode": "busy"}],
+           "events": [{"calendarId": "a", "allDay": False, "start": "x", "end": "y", "title": "Private thing"}]}
+    r = client.put("/v1/me/calendar-snapshot", json=bad, headers=bearer(phone))
+    assert r.status_code == 422 and "Private thing" not in r.text
+
+
+def test_all_day_event_after_window_excluded(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    now = datetime.now(UTC)
+    snap = {"windowStart": now.isoformat(), "windowEnd": (now + timedelta(days=6)).isoformat(),
+            "calendars": [{"id": "a", "name": "Home", "mode": "titles"}],
+            "events": [{"calendarId": "a", "allDay": True, "start": "2030-01-03", "end": "2030-01-04", "title": "Later"},
+                       {"calendarId": "a", "allDay": True, "start": "2030-01-02", "end": "2030-01-03", "title": "In"}]}
+    client.put("/v1/me/calendar-snapshot", json=snap, headers=bearer(phone))
+    cal = client.get("/v1/frame/calendar?start=2030-01-01T00:00:00-05:00&end=2030-01-03T00:00:00-05:00", headers=bearer(frame_token)).json()
+    assert [e["title"] for e in cal["events"]] == ["In"]
+
+
+def test_inbox_full_page_resumes_from_last_item(client, frame_token, settings):
+    path = Path(settings.data_dir) / "hub.db"
+    display = Path(settings.data_dir) / "display"
+    with db.closing(db.connect(path)) as c, db.transaction(c):
+        for i in range(1, 56):
+            f = display / f"{i}.jpg"
+            f.write_bytes(b"x")
+            c.execute("INSERT INTO photos (id, seq, sha1, client_id, source, mime, bytes, received_at, display_path, immich_status)"
+                      " VALUES (?,?,?,?,?,?,?,?,?,?)", (f"p{i}", i, "s", "c", "app", "image/jpeg", 1, datetime.now(UTC).isoformat(), str(f), "pending"))
+    first = client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()
+    assert len(first["items"]) == 50 and first["seq"] == 50
+    second = client.get(f"/v1/frame/inbox?after={first['seq']}", headers=bearer(frame_token)).json()
+    assert [i["seq"] for i in second["items"]] == [51, 52, 53, 54, 55]
+
+
+def test_immich_permanent_failure_marks_failed(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(phone))
+    s = type(settings)(**{**settings.__dict__, "immich_url": "https://immich.test", "immich_album_id": "a", "immich_upload_key": "k"})
+    path = Path(settings.data_dir) / "hub.db"
+    asyncio.run(immich.upload_pending(s, path, transport=httpx.MockTransport(lambda r: httpx.Response(400, json={}))))
+    with db.closing(db.connect(path)) as c:
+        assert c.execute("SELECT immich_status FROM photos").fetchone()[0] == "failed"
+    assert client.get("/healthz").json()["failedImmich"] == 1
+
+
+def test_handled_feedback_is_purged_after_30_days(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    fid = client.post("/v1/feedback", data={"text": "hi"}, headers=bearer(phone)).json()["id"]
+    path = Path(settings.data_dir) / "hub.db"
+    with db.closing(db.connect(path)) as c:
+        c.execute("UPDATE feedback SET acked_at = ? WHERE id = ?", ((datetime.now(UTC) - timedelta(days=31)).isoformat(), fid))
+    immich.cleanup(settings, path)
+    with db.closing(db.connect(path)) as c:
+        assert c.execute("SELECT text FROM feedback WHERE id = ?", (fid,)).fetchone()[0] is None
+
+
+def test_tokens_redacted_from_logs():
+    import logging
+    from athena_hub.app import Redact
+    record = logging.LogRecord("x", logging.INFO, "f", 1, "token %s", ("ath_phone_abcDEF123-_",), None)
+    Redact().filter(record)
+    assert "abcDEF" not in record.getMessage()

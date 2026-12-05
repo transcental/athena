@@ -31,6 +31,8 @@ def main(argv: list[str]) -> int:
         with db.closing(db.connect(db_path)) as c, db.transaction(c):
             n = c.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (auth.iso(auth.now()), argv[1])).rowcount
             c.execute("DELETE FROM calendars WHERE client_id = ?", (argv[1],))
+            # A revoked frame's live pairing codes stop working too
+            c.execute("UPDATE pairing_codes SET expires_at = ? WHERE frame_client_id = ? AND used_at IS NULL", (auth.iso(auth.now()), argv[1]))
             auth.audit(c, None, "cli_revoke", argv[1])
         print("revoked" if n else "no active client with that id")
         return 0 if n else 1

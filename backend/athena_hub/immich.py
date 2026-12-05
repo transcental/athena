@@ -13,6 +13,11 @@ from .notify import alert
 
 log = logging.getLogger("athena.immich")
 BACKOFF = [5, 15, 60, 300, 900]
+MAX_ATTEMPTS = 20
+
+
+class Permanent(Exception):
+    """An upload that retrying won't fix."""
 
 
 async def worker(settings, db_path: Path, stop: asyncio.Event) -> None:
@@ -20,7 +25,7 @@ async def worker(settings, db_path: Path, stop: asyncio.Event) -> None:
     while not stop.is_set():
         try:
             if settings.immich_enabled:
-                await upload_pending(settings, db_path)
+                await upload_pending(settings, db_path, stop=stop)
             last_alert = await maybe_alert(settings, db_path, last_alert)
             cleanup(settings, db_path)
         except Exception as exc:
@@ -43,10 +48,10 @@ def claim(db_path: Path):
         return row
 
 
-async def upload_pending(settings, db_path: Path, transport=None) -> None:
+async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.Event | None = None) -> None:
     async with httpx.AsyncClient(transport=transport, timeout=120, headers={"x-api-key": settings.immich_upload_key, "Accept": "application/json",
                                                        "User-Agent": "athena-hub/0.1"}) as client:
-        while (row := claim(db_path)) is not None:
+        while (stop is None or not stop.is_set()) and (row := claim(db_path)) is not None:
             try:
                 asset_id = row["immich_asset_id"] or await upload(client, settings, db_path, row)
                 await add_to_album(client, settings, asset_id)
@@ -56,11 +61,16 @@ async def upload_pending(settings, db_path: Path, transport=None) -> None:
                 log.info(json.dumps({"event": "immich_uploaded", "photo": row["id"]}))
             except Exception as exc:
                 attempts = row["attempts"] + 1
-                code = getattr(getattr(exc, "response", None), "status_code", None) or type(exc).__name__
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                code = status or type(exc).__name__
+                # 4xx other than timeouts and rate limits, a missing file, or too many tries: give up on this photo
+                permanent = (isinstance(exc, (Permanent, FileNotFoundError)) or (status and 400 <= status < 500 and status not in (408, 429))
+                             or attempts >= MAX_ATTEMPTS)
                 with db.closing(db.connect(db_path)) as conn:
-                    conn.execute("UPDATE photos SET attempts=?, next_attempt_at=?, lease_until=NULL, last_error=? WHERE id=?",
-                                 (attempts, iso(now() + timedelta(seconds=BACKOFF[min(attempts, len(BACKOFF)) - 1])), str(code)[:40], row["id"]))
-                log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": str(code)[:40]}))
+                    conn.execute("UPDATE photos SET attempts=?, next_attempt_at=?, lease_until=NULL, last_error=?, immich_status=? WHERE id=?",
+                                 (attempts, iso(now() + timedelta(seconds=BACKOFF[min(attempts, len(BACKOFF)) - 1])), str(code)[:40],
+                                  "failed" if permanent else "pending", row["id"]))
+                log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": str(code)[:40], "permanent": bool(permanent)}))
                 return
 
 
@@ -83,7 +93,7 @@ async def add_to_album(client, settings, asset_id: str) -> None:
     r.raise_for_status()
     result = r.json()
     if result and not result[0].get("success") and result[0].get("error") != "duplicate":
-        raise RuntimeError(f"album add: {result[0].get('error')}")
+        raise Permanent(f"album add: {result[0].get('error')}")
 
 
 async def maybe_alert(settings, db_path: Path, last_alert):
@@ -98,8 +108,24 @@ async def maybe_alert(settings, db_path: Path, last_alert):
 
 
 def cleanup(settings, db_path: Path) -> None:
-    """Originals go 24 h after upload; display copies beyond the newest 50 go too."""
+    """Retention: originals 24 h after upload (7 days if the upload failed for good), display copies beyond
+    the newest 50, feedback 30 days after it was handled, calendars from phones that stopped syncing a week ago."""
+    tmp = Path(settings.data_dir) / "tmp"
+    if tmp.exists():
+        for f in tmp.iterdir():
+            if f.stat().st_mtime < now().timestamp() - 3600:
+                f.unlink(missing_ok=True)
     with db.closing(db.connect(db_path)) as conn:
+        for row in conn.execute("SELECT id, original_path FROM photos WHERE immich_status='failed' AND original_path IS NOT NULL"
+                                " AND received_at < ?", (iso(now() - timedelta(days=7)),)).fetchall():
+            Path(row["original_path"]).unlink(missing_ok=True)
+            conn.execute("UPDATE photos SET original_path=NULL WHERE id=?", (row["id"],))
+        for row in conn.execute("SELECT id, screenshot_path FROM feedback WHERE acked_at < ? AND (text IS NOT NULL OR screenshot_path IS NOT NULL)",
+                                (iso(now() - timedelta(days=30)),)).fetchall():
+            if row["screenshot_path"]:
+                Path(row["screenshot_path"]).unlink(missing_ok=True)
+            conn.execute("UPDATE feedback SET text=NULL, screenshot_path=NULL WHERE id=?", (row["id"],))
+        conn.execute("DELETE FROM calendars WHERE last_synced_at < ?", (iso(now() - timedelta(days=7)),))
         cutoff = iso(now() - timedelta(hours=24))
         for row in conn.execute("SELECT id, original_path FROM photos WHERE immich_status='uploaded' AND original_path IS NOT NULL"
                                 " AND uploaded_at < ?", (cutoff,)).fetchall():

@@ -19,6 +19,7 @@ class Settings:
     min_free_bytes: int = 5 * 1024 ** 3
     photos_per_day: int = 300
     web_uploads: int = 50
+    web_photos_per_day: int = 200
     keep_display: int = 50
     inbox_hold_seconds: float = 45.0
 
