@@ -29,7 +29,17 @@ person, so all of that person's phones and browsers are admins.
   - `POST /v1/web/passkey/register/verify` (session) `{credential}` → 201
   - `POST /v1/web/passkey/login/options` → PublicKeyCredentialRequestOptions JSON (discoverable credentials, no allow-list)
   - `POST /v1/web/passkey/login/verify` `{credential}` → `{clientId, person, isAdmin}` and sets the session cookie
-- `POST /v1/web/logout` (session) → 204, clears the cookie.
+- `POST /v1/web/logout` (session) → 204, clears the cookie. Also 204 with no valid session, so a stale tab can always log out.
+- Details the code settles:
+  - Missing `X-Athena: 1` on a cookie-authenticated state-changing request → 403 `csrf`. The cookie-setting endpoints
+    (`/v1/web/pair`, passkey login, logout) need the header too.
+  - Session cookie: random `ath_session_…` token (only its SHA-256 is stored), 30 days, `Path=/`. `Secure` is left off
+    only when `ATHENA_PUBLIC_URL` is `http://localhost…`. The WebAuthn rp id is that URL's host, the origin its scheme and host.
+  - Challenges live server-side for 5 minutes and are used up on the first verify attempt, pass or fail. Passkeys require
+    user verification and a resident key. Registering the same credential twice → 409 `already_registered`; any bad
+    credential → 400 `invalid_credential`.
+  - A passkey belongs to the browser client that registered it: logging in with it starts a new session for that client.
+    Revoking (or unpairing) that browser ends its sessions and deletes its passkeys.
 
 ## People and their things
 
@@ -46,8 +56,12 @@ person, so all of that person's phones and browsers are admins.
 
 ## Admin (browser or phone of an admin)
 
-- `GET /v1/admin/clients` → `{items: [{id, kind, name, person, platform, lastSeenAt, createdAt, revoked}]}`
-- `POST /v1/admin/clients/{id}/revoke` → 204
+Non-admins get 403 `forbidden`.
+
+- `GET /v1/admin/clients` → `{items: [{id, kind, name, person, platform, lastSeenAt, createdAt, revoked}]}`, newest first.
+  Visitor (`web`) sessions that have expired or been revoked are left out.
+- `POST /v1/admin/clients/{id}/revoke` → 204 (404 for an unknown id). Also ends that client's sessions, deletes its
+  passkeys and calendars, and voids a frame's live pairing codes.
 - `GET /v1/admin/frame-settings`, `PUT /v1/admin/frame-settings` → the frame settings object below.
 
 ## Frame

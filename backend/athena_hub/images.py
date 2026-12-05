@@ -88,6 +88,14 @@ def clean_jpeg(im, quality=85) -> bytes:
     return out.getvalue()
 
 
+def thumbnail(path, width=480) -> bytes:
+    """A small copy of a display copy for the dashboard's grid. Display copies are already clean, so this is only a resize."""
+    with Image.open(path, formats=["JPEG"]) as im:
+        im.draft("RGB", (width, width * 2))
+        im.thumbnail((width, width * 2), Image.Resampling.LANCZOS)
+        return clean_jpeg(im.convert("RGB"), quality=80)
+
+
 def screenshot_copy(raw: bytes) -> bytes:
     """Feedback screenshots: PNG/JPEG/WebP only, at most 25 MP, re-encoded without metadata."""
     with Image.open(io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]) as im:

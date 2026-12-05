@@ -45,6 +45,34 @@ MIGRATIONS = [
     """,
     # Which frame's code a visitor session came from, for the per-frame visitor budget
     "ALTER TABLE clients ADD COLUMN issued_by TEXT;",
+    # Browser sessions, passkeys and the frame settings edited from the dashboard
+    """
+    CREATE TABLE sessions (
+        id INTEGER PRIMARY KEY, token_sha256 TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL REFERENCES clients(id),
+        created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
+    );
+    CREATE INDEX sessions_client ON sessions (client_id);
+    CREATE TABLE passkeys (
+        credential_id TEXT PRIMARY KEY, client_id TEXT NOT NULL REFERENCES clients(id), person_id INTEGER NOT NULL,
+        public_key BLOB NOT NULL, sign_count INTEGER NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT
+    );
+    CREATE TABLE webauthn_challenges (
+        challenge_sha256 TEXT PRIMARY KEY, purpose TEXT NOT NULL, client_id TEXT, expires_at TEXT NOT NULL
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+    ALTER TABLE people ADD COLUMN webauthn_user_id TEXT;
+    """,
+    """
+    ALTER TABLE feedback ADD COLUMN status TEXT NOT NULL DEFAULT 'received';
+    ALTER TABLE feedback ADD COLUMN status_note TEXT;
+    ALTER TABLE feedback ADD COLUMN status_updated_at TEXT;
+    """,
+    # Scopes are copied onto each client row when it is created, so existing frames and agents need the new ones.
+    # Frozen here on purpose: a later scope change gets its own migration.
+    """
+    UPDATE clients SET scopes = '["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read"]' WHERE kind = 'frame';
+    UPDATE clients SET scopes = '["feedback:read", "feedback:ack", "feedback:status"]' WHERE kind = 'agent';
+    """,
 ]
 
 

@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0f1115">
+<title>athena</title>
+<link rel="stylesheet" href="/dashboard/app.css">
+</head>
+<body>
+<header id="top" class="hidden">
+  <div class="bar">
+    <span class="brand">athena</span>
+    <nav id="tabs" aria-label="Sections">
+      <button type="button" data-tab="photos">Photos</button>
+      <button type="button" data-tab="feedback">Feedback</button>
+      <button type="button" data-tab="devices" class="admin-only">Devices</button>
+      <button type="button" data-tab="frame" class="admin-only">Frame</button>
+      <button type="button" data-tab="account">You</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section id="view-loading"><p class="muted">Loading…</p></section>
+
+  <section id="view-welcome" class="hidden">
+    <h1>athena</h1>
+    <p class="muted">Send photos to the household frame, and keep track of what you've asked for.</p>
+    <div class="welcome">
+      <div class="card" id="login-card">
+        <h2>Log in</h2>
+        <p class="muted">Use the passkey you saved when you paired. It works on any device your passwords sync to.</p>
+        <button type="button" id="login">Log in with a passkey</button>
+      </div>
+      <form class="card" id="pair-form" autocomplete="off">
+        <h2>Pair this browser</h2>
+        <p class="muted" id="pair-hint">Tap the frame's screen to show a code, then enter it here. This adds you to the household.</p>
+        <label>Code from the frame
+          <input id="pair-code" class="code" type="text" maxlength="9" required autocapitalize="characters" spellcheck="false" placeholder=" ">
+        </label>
+        <label>Your name
+          <input id="pair-person" type="text" maxlength="40" required autocomplete="given-name" placeholder=" ">
+        </label>
+        <label>Name for this browser
+          <input id="pair-device" type="text" maxlength="60" required placeholder="Laptop">
+        </label>
+        <button type="submit">Join the household</button>
+        <a id="send-instead" class="button secondary hidden" href="/p">Just send photos instead</a>
+      </form>
+    </div>
+  </section>
+
+  <section id="view-passkey" class="hidden">
+    <h1>Save a passkey</h1>
+    <p class="muted">A passkey lets you log back in here, or on any device your passwords sync to, without a new code from the frame.
+      Your phone or computer will ask for your face, fingerprint or screen lock.</p>
+    <p class="muted hidden" id="passkey-unsupported">This browser can't save passkeys. You can keep using it while this session lasts (30 days).</p>
+    <button type="button" id="passkey-save">Save a passkey</button>
+    <button type="button" id="passkey-skip" class="secondary">Not now</button>
+  </section>
+
+  <section id="view-photos" class="hidden">
+    <div class="card">
+      <h2>Send photos</h2>
+      <p class="muted">They show up on the frame straight away and are saved to the shared album.</p>
+      <label class="button">Choose photos<input id="photo-files" type="file" accept="image/*" multiple hidden></label>
+      <ul id="upload-list" class="uploads"></ul>
+    </div>
+    <h2>Your recent photos</h2>
+    <p class="muted hidden" id="photos-empty">Nothing yet. Photos you send from any of your devices appear here.</p>
+    <div id="photo-grid" class="grid"></div>
+  </section>
+
+  <section id="view-feedback" class="hidden">
+    <form class="card" id="feedback-form">
+      <h2>Send feedback</h2>
+      <fieldset class="segmented" aria-label="Kind">
+        <label><input type="radio" name="category" value="idea" checked><span>Idea</span></label>
+        <label><input type="radio" name="category" value="bug"><span>Bug</span></label>
+        <label><input type="radio" name="category" value="other"><span>Other</span></label>
+      </fieldset>
+      <label>What's on your mind?
+        <textarea id="feedback-text" maxlength="4000" required></textarea>
+      </label>
+      <label>Screenshot (optional)
+        <input id="feedback-shot" type="file" accept="image/png,image/jpeg,image/webp">
+      </label>
+      <button type="submit">Send</button>
+    </form>
+    <h2>What you've sent</h2>
+    <p class="muted hidden" id="feedback-empty">Nothing yet.</p>
+    <ul id="feedback-list" class="list"></ul>
+  </section>
+
+  <section id="view-devices" class="hidden">
+    <h1>Devices</h1>
+    <p class="muted">Everything that can talk to the hub. Revoking one signs it out for good; it would need a new code from the frame.</p>
+    <ul id="device-list" class="list"></ul>
+  </section>
+
+  <section id="view-frame" class="hidden">
+    <h1>Frame settings</h1>
+    <p class="muted">Leave a field empty to keep the frame's own setting. The frame picks up changes within a few minutes.</p>
+    <form class="card" id="frame-form" novalidate>
+      <fieldset id="frame-fields" class="plain">
+      <div class="row">
+        <label>Seconds per photo
+          <input name="slideSeconds" type="number" min="10" max="600" step="1" placeholder=" ">
+        </label>
+        <label>Dashboard stays open (seconds)
+          <input name="dashboardSeconds" type="number" min="10" max="600" step="1" placeholder=" ">
+        </label>
+      </div>
+      <div class="row">
+        <label>Night mode starts
+          <input name="nightStart" type="text" inputmode="numeric" pattern="([01][0-9]|2[0-3]):[0-5][0-9]" placeholder="23:00">
+        </label>
+        <label>Night mode ends
+          <input name="nightEnd" type="text" inputmode="numeric" pattern="([01][0-9]|2[0-3]):[0-5][0-9]" placeholder="07:00">
+        </label>
+      </div>
+      <div class="row">
+        <label>Second time zone
+          <input name="zone" type="text" maxlength="64" placeholder="Europe/London" autocapitalize="off" spellcheck="false">
+        </label>
+        <label>Its label
+          <input name="zoneLabel" type="text" maxlength="12" placeholder="UK">
+        </label>
+      </div>
+      <label>Also show photos sent through the AiMOR app
+        <select name="mixAimor">
+          <option value="">Keep the frame's setting</option>
+          <option value="true">On</option>
+          <option value="false">Off</option>
+        </select>
+      </label>
+      <h2>Home Assistant</h2>
+      <div class="row">
+        <label>Room temperature
+          <input name="roomTemperature" type="text" pattern="(sensor|weather|calendar)\.[a-z0-9_]+" placeholder="sensor.living_room_temperature" autocapitalize="off" spellcheck="false">
+        </label>
+        <label>Room humidity
+          <input name="roomHumidity" type="text" pattern="(sensor|weather|calendar)\.[a-z0-9_]+" placeholder="sensor.living_room_humidity" autocapitalize="off" spellcheck="false">
+        </label>
+      </div>
+      <label>Weather
+        <input name="weather" type="text" pattern="(sensor|weather|calendar)\.[a-z0-9_]+" placeholder="weather.home" autocapitalize="off" spellcheck="false">
+      </label>
+      <label>Calendars (one per line, up to 10)
+        <textarea name="calendars" rows="4" placeholder="calendar.family" autocapitalize="off" spellcheck="false"></textarea>
+      </label>
+      <p class="error hidden" id="frame-error" role="alert"></p>
+      <button type="submit">Save</button>
+      </fieldset>
+    </form>
+  </section>
+
+  <section id="view-account" class="hidden">
+    <h1 id="account-name">You</h1>
+    <p class="muted" id="account-device"></p>
+    <div class="card">
+      <h2>Passkeys</h2>
+      <p class="muted">Add a passkey to log in on this device, or on one your passwords don't sync to.</p>
+      <button type="button" id="account-passkey" class="secondary">Add a passkey</button>
+    </div>
+    <button type="button" id="account-logout" class="secondary">Log out</button>
+    <button type="button" id="account-unpair" class="danger">Remove this browser</button>
+  </section>
+</main>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/dashboard/app.js"></script>
+</body>
+</html>
