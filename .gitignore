@@ -8,3 +8,4 @@ local.properties
 config/*.json
 !config/athena.example.json
 tools/sethome/build/
+__pycache__/
