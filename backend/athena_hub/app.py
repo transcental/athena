@@ -168,6 +168,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for h in logging.getLogger().handlers + logging.getLogger("uvicorn.error").handlers:
             h.addFilter(Redact())
         db.migrate(db_path)
+        with db.closing(conn()) as c, db.transaction(c):
+            auth.bootstrap(c, settings.bootstrap_clients)
         task = asyncio.create_task(immich.worker(settings, db_path, stop))
         yield
         stop.set()

@@ -60,6 +60,25 @@ def create_client(conn, kind: str, name: str, person_id=None, platform=None, app
     return client_id, token
 
 
+def bootstrap(conn, spec: str) -> int:
+    """Creates frame/receiver/agent clients from token hashes (ATHENA_BOOTSTRAP_CLIENTS). Existing ones are left alone,
+    including revoked ones, so revoking with the CLI sticks."""
+    if not spec.strip():
+        return 0
+    added = 0
+    for item in json.loads(spec):
+        kind, digest = item["kind"], item["sha256"].lower()
+        if kind not in ("frame", "receiver", "agent") or len(digest) != 64:
+            raise ValueError("bad bootstrap client")
+        if conn.execute("SELECT 1 FROM clients WHERE token_sha256 = ?", (digest,)).fetchone():
+            continue
+        conn.execute("INSERT INTO clients (id, kind, name, scopes, token_sha256, created_at) VALUES (?,?,?,?,?,?)",
+                     (new_client_id(), kind, str(item.get("name", kind))[:60], json.dumps(SCOPES[kind]), digest, iso(now())))
+        audit(conn, None, f"bootstrap_{kind}", digest[:12])
+        added += 1
+    return added
+
+
 def create_person(conn, name: str) -> int:
     count = conn.execute("SELECT count(*) FROM people").fetchone()[0]
     cur = conn.execute("INSERT INTO people (name, colour, created_at) VALUES (?,?,?)",

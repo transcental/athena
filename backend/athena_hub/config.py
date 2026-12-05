@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -10,10 +10,15 @@ class Settings:
     frame_tz: str = "America/New_York"
     immich_url: str = ""
     immich_album_id: str = ""
-    immich_upload_key: str = ""
-    # Alerts go to an ntfy topic, e.g. https://ntfy.example.com/athena
-    ntfy_url: str = ""
-    ntfy_token: str = ""
+    immich_upload_key: str = field(default="", repr=False)
+    # Alerts go to Signal through a signal-cli-rest-api bot
+    signal_url: str = ""
+    signal_token: str = field(default="", repr=False)
+    signal_from: str = ""
+    signal_to: str = ""
+    # Clients created at startup from token hashes, so no shell in the container is needed:
+    # JSON list of {"kind": "frame"|"receiver"|"agent", "name": ..., "sha256": <sha256 of the token>}
+    bootstrap_clients: str = ""
 
     max_photo_bytes: int = 40 * 1024 * 1024
     min_free_bytes: int = 5 * 1024 ** 3
@@ -37,6 +42,9 @@ def from_env() -> Settings:
         immich_url=env("ATHENA_IMMICH_URL", "").rstrip("/"),
         immich_album_id=env("ATHENA_IMMICH_ALBUM_ID", ""),
         immich_upload_key=env("ATHENA_IMMICH_UPLOAD_KEY", ""),
-        ntfy_url=env("ATHENA_NTFY_URL", ""),
-        ntfy_token=env("ATHENA_NTFY_TOKEN", ""),
+        signal_url=env("ATHENA_SIGNAL_URL", "").rstrip("/"),
+        signal_token=env("ATHENA_SIGNAL_TOKEN", ""),
+        signal_from=env("ATHENA_SIGNAL_FROM", ""),
+        signal_to=env("ATHENA_SIGNAL_TO", ""),
+        bootstrap_clients=env("ATHENA_BOOTSTRAP_CLIENTS", ""),
     )

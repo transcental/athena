@@ -1,4 +1,7 @@
-"""Short alerts to Amber through ntfy. Built from server-side values only: no tokens, codes or user-entered text."""
+"""Short alerts to Amber over Signal, through her signal-cli-rest-api bot (behind secured-signal-api).
+
+Built from server-side values only: no tokens, codes or user-entered text.
+"""
 import logging
 
 import httpx
@@ -6,14 +9,17 @@ import httpx
 log = logging.getLogger("athena.notify")
 
 
-async def alert(settings, title: str, message: str) -> None:
-    if not settings.ntfy_url:
+async def alert(settings, title: str, message: str, transport=None) -> None:
+    if not (settings.signal_url and settings.signal_token and settings.signal_to):
         return
-    headers = {"Title": title}
-    if settings.ntfy_token:
-        headers["Authorization"] = f"Bearer {settings.ntfy_token}"
+    body = {"message": f"{title}\n{message}", "recipients": [settings.signal_to]}
+    if settings.signal_from:
+        body["number"] = settings.signal_from
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(settings.ntfy_url, content=message.encode(), headers=headers)
+        async with httpx.AsyncClient(transport=transport, timeout=10) as client:
+            r = await client.post(f"{settings.signal_url}/v2/send", json=body,
+                                  headers={"Authorization": f"Bearer {settings.signal_token}"})
+            if r.status_code >= 300:
+                log.warning("alert rejected: HTTP %s", r.status_code)
     except Exception as exc:
         log.warning("alert failed: %s", type(exc).__name__)

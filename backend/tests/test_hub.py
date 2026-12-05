@@ -345,3 +345,33 @@ def test_tokens_redacted_from_logs():
     record = logging.LogRecord("x", logging.INFO, "f", 1, "token %s", ("ath_phone_abcDEF123-_",), None)
     Redact().filter(record)
     assert "abcDEF" not in record.getMessage()
+
+
+def test_bootstrap_clients_from_token_hashes(tmp_path):
+    from fastapi.testclient import TestClient
+    from athena_hub import auth
+    from athena_hub.app import create_app
+    from athena_hub.config import Settings
+    token = auth.new_token("frame")
+    spec = json.dumps([{"kind": "frame", "name": "athena frame", "sha256": auth.sha256(token)}])
+    s = Settings(data_dir=tmp_path, min_free_bytes=0, bootstrap_clients=spec)
+    with TestClient(create_app(s)) as c:
+        assert c.post("/v1/frame/pairing-codes", headers=bearer(token)).status_code == 201
+    with TestClient(create_app(s)) as c:  # restart: not duplicated
+        with db.closing(db.connect(tmp_path / "hub.db")) as conn:
+            assert conn.execute("SELECT count(*) FROM clients WHERE kind = 'frame'").fetchone()[0] == 1
+
+
+def test_signal_alert_shape(settings):
+    from athena_hub.notify import alert
+    seen = {}
+
+    def handler(request):
+        seen["auth"] = request.headers["authorization"]
+        seen["body"] = json.loads(request.content)
+        seen["path"] = request.url.path
+        return httpx.Response(201, json={})
+
+    s = type(settings)(**{**settings.__dict__, "signal_url": "https://signal.test", "signal_token": "t", "signal_from": "+1", "signal_to": "+2"})
+    asyncio.run(alert(s, "Title", "Body", transport=httpx.MockTransport(handler)))
+    assert seen == {"auth": "Bearer t", "path": "/v2/send", "body": {"message": "Title\nBody", "recipients": ["+2"], "number": "+1"}}
