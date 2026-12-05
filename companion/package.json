@@ -8,7 +8,8 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --experimental-strip-types lib/*.test.ts",
+    "test": "node --test --experimental-strip-types lib/*.test.ts tests/*.test.ts",
+    "test:share": "swiftc -o \"${TMPDIR:-/tmp}/athena-share-tests\" targets/share/UploadPacer.swift tests/share-extension/main.swift && \"${TMPDIR:-/tmp}/athena-share-tests\"",
     "doctor": "expo-doctor"
   },
   "dependencies": {

@@ -29,7 +29,8 @@ jobs:
       run:
         working-directory: companion
     env:
-      EXPO_PUBLIC_ATHENA_API: ${{ secrets.ATHENA_API_URL || 'https://athena.example.com' }}
+      # The real hub URL is set only on the steps of a release build (below); everything else uses this
+      EXPO_PUBLIC_ATHENA_API: https://athena.example.com
       ATHENA_BUILD_NUMBER: ${{ github.run_number }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
@@ -66,8 +67,12 @@ jobs:
         run: |
           npm run typecheck
           npm test
+          npm run test:share
 
+      # The hub URL is baked in at prebuild (app config) and again when Xcode bundles the JS
       - name: Prebuild
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ steps.mode.outputs.release == 'true' && secrets.ATHENA_API_URL || 'https://athena.example.com' }}
         run: npx expo prebuild --platform ios
 
       - name: Simulator build (unsigned)
@@ -102,6 +107,7 @@ jobs:
       - name: Archive
         if: steps.mode.outputs.release == 'true'
         env:
+          EXPO_PUBLIC_ATHENA_API: ${{ secrets.ATHENA_API_URL }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: >-

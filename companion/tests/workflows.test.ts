@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+// The repo is public: a build with the real hub URL (secrets.ATHENA_API_URL) or the upload key must never be
+// published as an artifact, and real builds run only on main or by hand. Text checks, since there's no YAML
+// parser here; actionlint covers the syntax.
+
+function read(name: string): string {
+  return readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8');
+}
+
+/** Job-level env of the `build` job, and its steps as text blocks. */
+function parse(yml: string): { jobEnv: string; steps: string[] } {
+  const build = yml.slice(yml.indexOf('\n  build:'));
+  const stepsAt = build.indexOf('\n    steps:');
+  const envAt = build.indexOf('\n    env:');
+  const jobEnv = envAt >= 0 && envAt < stepsAt ? build.slice(envAt, stepsAt) : '';
+  const body = build.slice(stepsAt);
+  const steps = body.split(/\n {6}- /).slice(1);
+  return { jobEnv, steps };
+}
+
+const REAL = /secrets\.(ATHENA_API_URL|ANDROID_UPLOAD_KEY\w*|PLAY_SERVICE_ACCOUNT_JSON|ASC_KEY_P8)\b(?!\s*!=\s*'')/;
+const GATED = /steps\.mode\.outputs\.release == 'true'/;
+
+for (const name of ['companion-android.yml', 'companion-ios.yml']) {
+  test(`${name}: the real hub URL and keys are used only by release steps`, () => {
+    const { jobEnv, steps } = parse(read(name));
+    assert.ok(steps.length > 5, 'found the steps');
+    assert.ok(!/secrets\.ATHENA_API_URL/.test(jobEnv), 'job-level env must not carry the real hub URL');
+    for (const step of steps) {
+      if (!REAL.test(step)) continue;
+      const first = step.split('\n')[0];
+      assert.ok(GATED.test(step), `step "${first}" uses a release secret without checking steps.mode.outputs.release`);
+    }
+  });
+
+  test(`${name}: release builds only on main or a manual run`, () => {
+    const mode = parse(read(name)).steps.find((s) => s.includes('id: mode'));
+    assert.ok(mode, 'has a "Decide what to build" step');
+    assert.match(mode, /github\.event_name == 'workflow_dispatch' \|\| \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)/);
+  });
+
+  test(`${name}: artifacts only from test builds`, () => {
+    const yml = read(name);
+    assert.ok(!yml.includes('actions/download-artifact'), 'no job should need a real build passed as an artifact');
+    for (const step of parse(yml).steps.filter((s) => s.includes('actions/upload-artifact'))) {
+      assert.match(step, /if: steps\.mode\.outputs\.release != 'true'/);
+    }
+  });
+}
+
+test('companion-android.yml: Play gets the bundle straight from the build output', () => {
+  const steps = parse(read('companion-android.yml')).steps;
+  const play = steps.find((s) => s.includes('r0adkll/upload-google-play'));
+  assert.ok(play, 'has the Play upload step in the build job');
+  assert.match(play, GATED);
+  assert.match(play, /releaseFiles: companion\/android\/app\/build\/outputs\/bundle\/release\/\*\.aab/);
+});
