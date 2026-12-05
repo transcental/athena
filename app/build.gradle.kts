@@ -11,8 +11,8 @@ android {
         // The frame runs Android 6.0.1
         minSdk = 23
         targetSdk = 23
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
         // Lets the app tell a real clock from the 1969 one the frame boots with
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
     }
