@@ -13,7 +13,7 @@ import java.io.File
  * Needs an API key with album.read, asset.read and asset.view.
  */
 class Immich(private val dir: File) {
-    data class Photo(val id: String, val file: File)
+    data class Photo(val id: String, val file: File, val sha1: String = "")
 
     private val previews = File(dir, "previews").apply { mkdirs() }
     private val indexFile = File(dir, "immich-index.json")
@@ -41,7 +41,9 @@ class Immich(private val dir: File) {
             val now = System.currentTimeMillis()
             val fp = "${album.optString("updatedAt")}|${album.optInt("assetCount")}"
             if (fp != fingerprint || now - lastList > 24 * 3600_000L) {
-                val ids = listImages(config)
+                val listed = listImages(config)
+                val ids = listed.map { it.first }
+                val sums = listed.toMap()
                 var failed = 0
                 for (id in ids) {
                     try {
@@ -51,7 +53,7 @@ class Immich(private val dir: File) {
                         failed++
                     }
                 }
-                val kept = ids.map { Photo(it, File(previews, "$it.jpg")) }.filter { it.file.exists() }
+                val kept = ids.map { Photo(it, File(previews, "$it.jpg"), sums[it] ?: "") }.filter { it.file.exists() }
                 // On the very first sync everything is new; only flag arrivals after that
                 if (photos.isNotEmpty() || fingerprint.isNotEmpty()) {
                     val known = photos.map { it.id }.toSet()
@@ -79,8 +81,9 @@ class Immich(private val dir: File) {
         }
     }
 
-    private fun listImages(config: Config): List<String> {
-        val ids = ArrayList<String>()
+    /** (asset id, SHA-1 hex) for every image in the album. */
+    private fun listImages(config: Config): List<Pair<String, String>> {
+        val ids = ArrayList<Pair<String, String>>()
         var cursor: String? = null
         do {
             val body = JSONObject()
@@ -92,7 +95,10 @@ class Immich(private val dir: File) {
             if (cursor != null) body.put("cursor", cursor)
             val result = postJson(config, "/api/search/metadata", body).getJSONObject("assets")
             val items = result.getJSONArray("items")
-            for (i in 0 until items.length()) ids += items.getJSONObject(i).getString("id")
+            for (i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
+                ids += item.getString("id") to sha1Hex(item.optString("checksum"))
+            }
             cursor = result.optString("nextCursor").takeIf { it.isNotEmpty() && it != "null" }
         } while (cursor != null)
         return ids
@@ -131,6 +137,13 @@ class Immich(private val dir: File) {
             if (!response.isSuccessful) throw RuntimeException("$path: HTTP ${response.code}")
             return JSONObject(response.body.string())
         }
+    }
+
+    /** Immich reports checksums as base64 SHA-1. */
+    private fun sha1Hex(b64: String): String = try {
+        android.util.Base64.decode(b64, android.util.Base64.DEFAULT).joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) {
+        ""
     }
 
     private fun loadIndex(): List<Photo> = try {

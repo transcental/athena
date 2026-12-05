@@ -117,6 +117,24 @@
         android:paddingTop="16dp"
         android:visibility="gone" />
 
+    <!-- Shown over a photo that was just sent with Quick Share -->
+    <TextView
+        android:id="@+id/shared"
+        style="@style/Overlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="32dp"
+        android:alpha="0"
+        android:background="@drawable/overlay_panel"
+        android:paddingBottom="14dp"
+        android:paddingEnd="28dp"
+        android:paddingStart="28dp"
+        android:paddingTop="14dp"
+        android:text="Just shared"
+        android:textSize="28sp"
+        android:visibility="gone" />
+
     <include
         android:id="@+id/dashboard"
         layout="@layout/dashboard"

@@ -37,6 +37,7 @@ class HomeActivity : Activity() {
     private val net = Executors.newSingleThreadScheduledExecutor()
     private val photosNet = Executors.newSingleThreadScheduledExecutor()
     private val decoder = Executors.newSingleThreadExecutor()
+    private val inboxThread = Executors.newSingleThreadExecutor()
 
     private lateinit var configFile: File
     @Volatile private var config: Config = Config.load(File("/nonexistent"))
@@ -45,6 +46,10 @@ class HomeActivity : Activity() {
     private lateinit var immich: Immich
     private val ha = HomeAssistant()
     private val factory = Factory()
+    private lateinit var inbox: Inbox
+
+    /** SHA-1s of photos already shown straight from Quick Share, so the album copy isn't pushed to the front again. */
+    private val sharedShown = HashSet<String>()
 
     private lateinit var slides: Array<ImageView>
     private val slideBitmaps = arrayOfNulls<Bitmap>(2)
@@ -75,6 +80,7 @@ class HomeActivity : Activity() {
         Http.init(this)
         configFile = File(filesDir, "config.json")
         immich = Immich(filesDir)
+        inbox = Inbox(filesDir) { file, sha1 -> main.post { showShared(file, sha1) } }
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
@@ -82,6 +88,7 @@ class HomeActivity : Activity() {
 
         net.scheduleWithFixedDelay({ safely("data tick") { dataTick() } }, 0, 20, TimeUnit.SECONDS)
         photosNet.scheduleWithFixedDelay({ safely("photo tick") { photoTick() } }, 2, 60, TimeUnit.SECONDS)
+        inboxThread.execute { inbox.run({ config }, ::clockValid) }
         minuteTick.run()
         main.postDelayed(slideTick, 1000)
     }
@@ -91,6 +98,7 @@ class HomeActivity : Activity() {
         net.shutdownNow()
         photosNet.shutdownNow()
         decoder.shutdownNow()
+        inboxThread.shutdownNow()
         super.onDestroy()
     }
 
@@ -141,8 +149,9 @@ class HomeActivity : Activity() {
         if (due(lastPhotos, 120, now)) {
             immich.sync(config)
             lastPhotos = now
-            val arrived = immich.takeFresh()
+            val arrived = immich.takeFresh().toMutableList()
             main.post {
+                arrived.removeAll { it.sha1.isNotEmpty() && it.sha1 in sharedShown }
                 if (arrived.isNotEmpty()) {
                     // Show new photos next, then carry on with the shuffle
                     arrived.asReversed().forEach { queue.addFirst(it) }
@@ -214,7 +223,7 @@ class HomeActivity : Activity() {
         // Every 5th photo also shows the stats panel at the top
         if (slidesShown % 5 == 0) showStats() else hideStats()
         // Keep the overlay and other layers above the photos
-        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
+        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.shared, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
@@ -295,6 +304,41 @@ class HomeActivity : Activity() {
         val status = findViewById<TextView>(R.id.status)
         status.visibility = if (problems.isEmpty()) View.GONE else View.VISIBLE
         status.text = problems.joinToString(" · ")
+    }
+
+    // ---- Quick Share ---------------------------------------------------------------
+
+    /** Shows a photo that was just sent with Quick Share, over whatever is on screen. */
+    private fun showShared(file: File, sha1: String) {
+        sharedShown += sha1
+        decoder.execute {
+            val bmp = try { SlideComposer.compose(file) } catch (e: Throwable) { Log.w(TAG, "shared photo failed", e); null }
+            main.post {
+                if (bmp == null) return@post
+                if (dashboardVisible) hideDashboard()
+                findViewById<View>(R.id.diagnostics).visibility = View.GONE
+                if (night) {
+                    // Wake from the night clock for one slide, then go back to it
+                    night = false
+                    findViewById<View>(R.id.night).visibility = View.GONE
+                    window.attributes = window.attributes.apply { screenBrightness = -1f }
+                    main.postDelayed({ updateNight() }, config.slideSeconds * 1000L - 500)
+                }
+                showSlide(bmp)
+                hideStats()
+                findViewById<View>(R.id.shared).apply {
+                    animate().cancel()
+                    visibility = View.VISIBLE
+                    alpha = 0f
+                    animate().alpha(1f).setStartDelay(600).setDuration(500).withEndAction {
+                        animate().alpha(0f).setStartDelay(8_000).setDuration(800).withEndAction { visibility = View.GONE }.start()
+                    }.start()
+                }
+                // Give the shared photo a full slide before moving on
+                main.removeCallbacks(slideTick)
+                main.postDelayed(slideTick, config.slideSeconds * 1000L)
+            }
+        }
     }
 
     // ---- Stats panel (every 5th photo) -----------------------------------------------
@@ -551,6 +595,7 @@ class HomeActivity : Activity() {
             "photos: ${immich.photos.size} cached (${allPhotos().size} in rotation), last sync ${ago(immich.lastSync)}, error: ${immich.lastError ?: "none"}",
             "home assistant: last sync ${ago(ha.lastSync)}, ${ha.events.size} events, error: ${ha.lastError ?: "none"}",
             "factory: ${factory.stats?.let { "ok ${ago(it.fetchedAt)}" } ?: "no data"}, error: ${factory.lastError ?: "none"}",
+            "quick share inbox: ${if (c.hasInbox) (if (inbox.connected) "connected" else "not connected") else "not set up"}, error: ${inbox.lastError ?: "none"}",
             "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
             "",
             "Tap to close.",

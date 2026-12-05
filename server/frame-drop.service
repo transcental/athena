@@ -1,0 +1,14 @@
+# systemd user unit: copy to ~/.config/systemd/user/ on the receiving machine, then
+#   systemctl --user daemon-reload && systemctl --user enable --now frame-drop
+[Unit]
+Description=Quick Share receiver for the athena photo frame
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/frame-drop/venv/bin/python %h/.local/share/frame-drop/frame_drop.py
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=default.target

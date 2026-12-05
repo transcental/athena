@@ -18,6 +18,10 @@
     "url": "",
     "proxy": "127.0.0.1:1056"
   },
+  "inbox": {
+    "url": "http://receiver-host:8788",
+    "proxy": "127.0.0.1:1056"
+  },
   "display": {
     "slideSeconds": 45,
     "zone": "Europe/London",

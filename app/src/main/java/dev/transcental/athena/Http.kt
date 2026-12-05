@@ -40,6 +40,12 @@ object Http {
             .build()
     }
 
+    /** Client for long-polls: the server holds the request open for up to ~50 s. */
+    fun longPoll(proxy: String): OkHttpClient =
+        (if (proxy.isNotEmpty()) viaProxy(proxy) else client).newBuilder()
+            .readTimeout(75, TimeUnit.SECONDS)
+            .build()
+
     /** Client for tailnet hosts, reached through the frame's tailscaled HTTP proxy ("host:port"). */
     fun viaProxy(proxy: String): OkHttpClient {
         val (host, port) = proxy.split(":")
