@@ -95,4 +95,12 @@ class AgendaTest {
         val ha = listOf(CalendarEvent("B", false, at(12), at(13)), CalendarEvent("A", true, at(0), at(0, day = 6)))
         assertEquals(listOf(ha[1], ha[0]), Agenda.merge(ha, emptyList()))
     }
+
+    @Test fun peopleLabelNamesOneAndCountsTheRest() {
+        val jo = Person("Jo", "#6CCB8F")
+        assertEquals("", Agenda.peopleLabel(emptyList()))
+        assertEquals("Sam", Agenda.peopleLabel(listOf(sam)))
+        assertEquals("Sam +1", Agenda.peopleLabel(listOf(sam, alex)))
+        assertEquals("Sam +2", Agenda.peopleLabel(listOf(sam, alex, jo)))
+    }
 }

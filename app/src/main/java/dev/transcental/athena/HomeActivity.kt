@@ -135,7 +135,7 @@ class HomeActivity : Activity() {
     /** Recomputes [config] from the pushed config and the hub's last good settings. */
     private fun applySettings() {
         val before = config
-        val settings = hub.settings
+        val settings = hub.settingsFor(baseConfig.hubUrl)
         val next = if (baseConfig.hasHub && settings != null) baseConfig.withOverrides(settings) else baseConfig
         config = next
         // New entities should show without waiting out the usual interval
@@ -552,14 +552,17 @@ class HomeActivity : Activity() {
             return
         }
         if (todays.isEmpty()) box.addView(label("Nothing else today", 28f, muted = true, top = 16))
-        todays.take(6).forEach { box.addView(eventRow(it, now)) }
+        // Names get at most a third of the row, so the title always keeps most of it. Before the
+        // first layout the box has no width yet; it is half the screen, less the dashboard padding.
+        val namesMax = (if (box.width > 0) box.width else resources.displayMetrics.widthPixels / 2) / 3
+        todays.take(6).forEach { box.addView(eventRow(it, now, namesMax)) }
         if (tomorrows.isNotEmpty()) {
             box.addView(label("Tomorrow", 22f, muted = true, top = 24))
-            tomorrows.take(3).forEach { box.addView(eventRow(it, now)) }
+            tomorrows.take(3).forEach { box.addView(eventRow(it, now, namesMax)) }
         }
     }
 
-    private fun eventRow(e: CalendarEvent, now: LocalDateTime): View {
+    private fun eventRow(e: CalendarEvent, now: LocalDateTime, namesMax: Int): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -595,9 +598,12 @@ class HomeActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         if (e.people.isNotEmpty()) {
-            row.addView(label(e.people.joinToString(", ") { it.name }, 24f, muted = true).apply {
+            row.addView(label(Agenda.peopleLabel(e.people), 24f, muted = true).apply {
                 maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = namesMax
                 setPadding(16, 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             })
         }
         return row
@@ -705,7 +711,7 @@ class HomeActivity : Activity() {
     private fun settingsDiagnostics(): List<String> {
         if (!baseConfig.hasHub) return listOf("frame settings: all from config.json (hub not set up)")
         val c = config
-        val settings = hub.settings
+        val settings = hub.settingsFor(baseConfig.hubUrl)
         val parsed = settings?.let { FrameSettings.parse(it) }
         val status = when {
             settings == null -> "none from the hub yet"

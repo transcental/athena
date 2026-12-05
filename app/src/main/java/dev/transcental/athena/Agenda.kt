@@ -80,5 +80,15 @@ object Agenda {
         return rows.values.sortedWith(compareBy({ !it.allDay }, { it.start }))
     }
 
+    /**
+     * The names beside an event: one name, or the first and how many more ("Sam +2"), so a family
+     * event doesn't push its title off the row. The row also caps the label's width and ellipsizes it.
+     */
+    fun peopleLabel(people: List<Person>): String = when (people.size) {
+        0 -> ""
+        1 -> people[0].name
+        else -> "${people[0].name} +${people.size - 1}"
+    }
+
     private fun clean(s: String, max: Int) = s.filterNot { it.isISOControl() }.trim().take(max)
 }
