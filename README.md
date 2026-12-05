@@ -34,6 +34,10 @@ Other scripts:
 
 Long-press the screen for a diagnostics page.
 
+## Companion app
+
+`companion/` is the phone app (Expo): pair with the frame, send photos from the share sheet or the app, share calendars and send feedback. It talks to athena-hub (`backend/`). See [`companion/README.md`](companion/README.md).
+
 ## Notes
 
 - Android 6's trust store lacks current roots, so the app bundles ISRG Root X1/X2 and GTS Root R1–R4 (`app/src/main/res/raw`) next to the platform roots.

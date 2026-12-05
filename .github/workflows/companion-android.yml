@@ -1,0 +1,150 @@
+# Builds the companion app for Android. Every push and pull request gets a test build: debug-signed, with the
+# placeholder hub URL, kept as an artifact. Only a push to main or a manual run, with the secrets listed in
+# companion/README.md, makes a real build (upload key, real hub URL). The repo is public, so a real build is
+# never uploaded as an artifact: it goes straight from this job to Play when asked, or nowhere.
+name: companion-android
+
+on:
+  push:
+    paths:
+      - 'companion/**'
+      - '.github/workflows/companion-android.yml'
+  pull_request:
+    paths:
+      - 'companion/**'
+      - '.github/workflows/companion-android.yml'
+  workflow_dispatch:
+    inputs:
+      play:
+        description: Upload this build to Play internal testing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: companion-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: companion
+    env:
+      ATHENA_BUILD_NUMBER: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide what to build
+        id: mode
+        working-directory: .
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 != '' }}
+          HAS_API_URL: ${{ secrets.ATHENA_API_URL != '' }}
+          WANTED: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        run: |
+          if [ "$WANTED" = true ] && [ "$HAS_KEYSTORE" = true ]; then
+            # A signed build with the placeholder URL would ship an app that can't reach anything
+            if [ "$HAS_API_URL" != true ]; then echo "::error::ATHENA_API_URL is not set"; exit 1; fi
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Test build: debug-signed, placeholder hub URL. Real builds run only on main or by hand, with the upload key in secrets."
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: companion/package-lock.json
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck and test
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Expo doctor
+        run: npx --yes expo-doctor@1.21.9
+
+      # The hub URL is baked in at prebuild (app config) and again when Gradle bundles the JS, so both steps
+      # get it, and only for a real build
+      - name: Prebuild
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ steps.mode.outputs.release == 'true' && secrets.ATHENA_API_URL || 'https://athena.example.com' }}
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Upload key
+        if: steps.mode.outputs.release == 'true'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/upload.keystore"
+          echo "ATHENA_UPLOAD_KEYSTORE=$RUNNER_TEMP/upload.keystore" >> "$GITHUB_ENV"
+
+      - name: Build APK and bundle
+        working-directory: companion/android
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ steps.mode.outputs.release == 'true' && secrets.ATHENA_API_URL || 'https://athena.example.com' }}
+          ATHENA_UPLOAD_KEYSTORE_PASSWORD: ${{ steps.mode.outputs.release == 'true' && secrets.ANDROID_UPLOAD_KEYSTORE_PASSWORD || '' }}
+          ATHENA_UPLOAD_KEY_ALIAS: ${{ steps.mode.outputs.release == 'true' && secrets.ANDROID_UPLOAD_KEY_ALIAS || '' }}
+          ATHENA_UPLOAD_KEY_PASSWORD: ${{ steps.mode.outputs.release == 'true' && secrets.ANDROID_UPLOAD_KEY_PASSWORD || '' }}
+        run: ./gradlew assembleRelease bundleRelease --no-daemon --console=plain
+
+      - name: Remove key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.keystore"
+
+      # Test builds only: they carry nothing private. A real build is never uploaded here (public repo).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.mode.outputs.release != 'true'
+        with:
+          name: companion-android-test-${{ github.run_number }}
+          path: |
+            companion/android/app/build/outputs/apk/release/*.apk
+            companion/android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 14
+
+      # Manual only: run the workflow with "Upload this build to Play internal testing" ticked. Uploads the
+      # bundle straight from the build output above, so no artifact is needed.
+      - name: Check Play secrets
+        id: play
+        if: github.event_name == 'workflow_dispatch' && inputs.play
+        env:
+          RELEASE: ${{ steps.mode.outputs.release }}
+          HAS_PLAY: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
+        run: |
+          if [ "$RELEASE" != true ]; then
+            echo "::error::Not uploading to Play: this is a test build (the upload key secrets are missing)."
+            exit 1
+          fi
+          if [ "$HAS_PLAY" != true ]; then
+            echo "::error::Not uploading to Play: PLAY_SERVICE_ACCOUNT_JSON is not set."
+            exit 1
+          fi
+          echo "upload=true" >> "$GITHUB_OUTPUT"
+
+      - uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5 # v1.1.5
+        if: steps.play.outputs.upload == 'true' && steps.mode.outputs.release == 'true'
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: dev.transcental.athena.companion
+          releaseFiles: companion/android/app/build/outputs/bundle/release/*.aab
+          track: internal
+          # Play takes only drafts until the first release has been rolled out by hand in Play Console; then set
+          # the PLAY_RELEASE_STATUS variable to "completed"
+          status: ${{ vars.PLAY_RELEASE_STATUS || 'draft' }}

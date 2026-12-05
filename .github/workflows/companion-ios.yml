@@ -1,0 +1,133 @@
+# Builds the companion app for iOS. With the App Store Connect secrets (companion/README.md) a push to main,
+# or a manual run, archives a signed build and uploads it to TestFlight. Without them it compiles an unsigned
+# simulator build instead, which still checks the app and the Swift share extension.
+name: companion-ios
+
+on:
+  push:
+    paths:
+      - 'companion/**'
+      - '.github/workflows/companion-ios.yml'
+  pull_request:
+    paths:
+      - 'companion/**'
+      - '.github/workflows/companion-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: companion-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: companion
+    env:
+      # The real hub URL is set only on the steps of a release build (below); everything else uses this
+      EXPO_PUBLIC_ATHENA_API: https://athena.example.com
+      ATHENA_BUILD_NUMBER: ${{ github.run_number }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide what to build
+        id: mode
+        working-directory: .
+        env:
+          READY: >-
+            ${{ secrets.ASC_KEY_ID != '' && secrets.ASC_ISSUER_ID != '' && secrets.ASC_KEY_P8 != ''
+            && secrets.APPLE_TEAM_ID != '' && secrets.ATHENA_API_URL != '' }}
+          WANTED: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        run: |
+          if [ "$READY" = true ] && [ "$WANTED" = true ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            [ "$READY" = true ] || echo "::notice::App Store Connect secrets missing: building for the simulator only, no TestFlight upload."
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: companion/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck and test
+        run: |
+          npm run typecheck
+          npm test
+          npm run test:share
+
+      # The hub URL is baked in at prebuild (app config) and again when Xcode bundles the JS
+      - name: Prebuild
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ steps.mode.outputs.release == 'true' && secrets.ATHENA_API_URL || 'https://athena.example.com' }}
+        run: npx expo prebuild --platform ios
+
+      - name: Simulator build (unsigned)
+        if: steps.mode.outputs.release != 'true'
+        run: >-
+          xcodebuild -workspace ios/athena.xcworkspace -scheme athena -configuration Release
+          -sdk iphonesimulator -destination 'generic/platform=iOS Simulator'
+          CODE_SIGNING_ALLOWED=NO -quiet build
+
+      - name: App Store Connect key
+        if: steps.mode.outputs.release == 'true'
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          EOF
+
+      # Automatic signing with the API key: Xcode fetches or creates the certificate and the profiles for
+      # the app and the share extension (both need the App Group and keychain group; see README)
+      - name: Archive
+        if: steps.mode.outputs.release == 'true'
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ secrets.ATHENA_API_URL }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: >-
+          xcodebuild -workspace ios/athena.xcworkspace -scheme athena -configuration Release
+          -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/athena.xcarchive"
+          -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/asc.p8"
+          -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          -quiet archive
+
+      - name: Upload to TestFlight
+        if: steps.mode.outputs.release == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: >-
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/athena.xcarchive"
+          -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export"
+          -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/asc.p8"
+          -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Remove key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/asc.p8"
