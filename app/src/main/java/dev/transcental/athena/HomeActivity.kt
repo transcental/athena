@@ -135,11 +135,19 @@ class HomeActivity : Activity() {
     private fun photoTick() {
         if (!clockValid() || !config.hasImmich) return
         val now = SystemClock.elapsedRealtime()
-        // Check more often while the album is still empty
-        if (due(lastPhotos, if (immich.photos.isEmpty()) 120 else 600, now)) {
+        // The album check is one small request, so new photos show up within a couple of minutes
+        if (due(lastPhotos, 120, now)) {
             immich.sync(config)
             lastPhotos = now
-            main.post { refreshText() }
+            val arrived = immich.takeFresh()
+            main.post {
+                if (arrived.isNotEmpty()) {
+                    // Show new photos next, then carry on with the shuffle
+                    arrived.asReversed().forEach { queue.addFirst(it) }
+                    if (!night && !dashboardVisible) main.post(slideTick)
+                }
+                refreshText()
+            }
         }
     }
 

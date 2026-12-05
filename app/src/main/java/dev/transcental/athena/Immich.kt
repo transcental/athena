@@ -26,6 +26,11 @@ class Immich(private val dir: File) {
 
     var lastError: String? = null
         private set
+
+    private val fresh = ArrayList<Photo>()
+
+    /** Photos that arrived since the last call, newest sync first. */
+    @Synchronized fun takeFresh(): List<Photo> = ArrayList(fresh).also { fresh.clear() }
     var lastSync = 0L
         private set
 
@@ -47,6 +52,11 @@ class Immich(private val dir: File) {
                     }
                 }
                 val kept = ids.map { Photo(it, File(previews, "$it.jpg")) }.filter { it.file.exists() }
+                // On the very first sync everything is new; only flag arrivals after that
+                if (photos.isNotEmpty() || fingerprint.isNotEmpty()) {
+                    val known = photos.map { it.id }.toSet()
+                    synchronized(this) { fresh += kept.filter { it.id !in known } }
+                }
                 // Drop previews of photos that have left the album
                 val keep = ids.toSet()
                 previews.listFiles()?.forEach { if (it.nameWithoutExtension !in keep) it.delete() }
