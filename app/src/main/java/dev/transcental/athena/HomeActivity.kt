@@ -51,6 +51,8 @@ class HomeActivity : Activity() {
     private var front = 0
     private var queue = ArrayDeque<Immich.Photo>()
     private var preparing = false
+    private var slidesShown = 0
+    private var statsShown = false
 
     @Volatile private var dashboardVisible = false
     private var night = false
@@ -208,8 +210,11 @@ class HomeActivity : Activity() {
         slideBitmaps[back] = bmp
         incoming.alpha = 0f
         incoming.bringToFront()
+        slidesShown++
+        // Every 5th photo also shows the stats panel at the top
+        if (slidesShown % 5 == 0) showStats() else hideStats()
         // Keep the overlay and other layers above the photos
-        listOf(R.id.empty, R.id.overlay, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
+        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
@@ -258,15 +263,21 @@ class HomeActivity : Activity() {
 
     private fun refreshText() {
         val now = ZonedDateTime.now()
-        val zone = try { ZoneId.of(config.zoneId) } catch (e: Exception) { ZoneId.of("Europe/London") }
-        val there = now.withZoneSameInstant(zone)
+        val there = now.withZoneSameInstant(secondZone())
         val outside = ha.weather?.temperature?.let { "${it.roundToInt()}°" } ?: ""
 
         text(R.id.date, now.format(shortDate))
         text(R.id.time, now.format(timeFmt))
-        text(R.id.zoneLabel, config.zoneLabel.uppercase(Locale.UK))
-        text(R.id.zoneTime, there.format(timeFmt) + if (there.toLocalDate() != now.toLocalDate()) " " + there.format(dayFmt) else "")
+        val inside = ha.room?.value?.let { String.format(Locale.UK, "%.1f°", it) } ?: ""
+        text(R.id.inside, inside)
+        findViewById<View>(R.id.insideIcon).visibility = if (inside.isEmpty()) View.GONE else View.VISIBLE
         text(R.id.outside, outside)
+        val icon = ha.weather?.condition?.let { weatherIcon(it, now.hour) } ?: 0
+        findViewById<ImageView>(R.id.outsideIcon).apply {
+            if (tag != icon) { setImageResource(icon); tag = icon }
+            visibility = if (icon == 0 || outside.isEmpty()) View.GONE else View.VISIBLE
+        }
+        if (statsShown) renderStats(now, there)
 
         text(R.id.nightTime, now.format(timeFmt))
         text(R.id.nightSub, listOf("${config.zoneLabel} ${there.format(timeFmt)}", outside).filter { it.isNotBlank() }.joinToString("   "))
@@ -284,6 +295,86 @@ class HomeActivity : Activity() {
         val status = findViewById<TextView>(R.id.status)
         status.visibility = if (problems.isEmpty()) View.GONE else View.VISIBLE
         status.text = problems.joinToString(" · ")
+    }
+
+    // ---- Stats panel (every 5th photo) -----------------------------------------------
+
+    private fun showStats() {
+        statsShown = true
+        val now = ZonedDateTime.now()
+        renderStats(now, now.withZoneSameInstant(secondZone()))
+        findViewById<View>(R.id.stats).apply {
+            visibility = View.VISIBLE
+            animate().alpha(1f).setStartDelay(800).setDuration(600).setListener(null).start()
+        }
+    }
+
+    private fun hideStats() {
+        if (!statsShown) return
+        statsShown = false
+        val panel = findViewById<View>(R.id.stats)
+        panel.animate().alpha(0f).setStartDelay(0).setDuration(600).setListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (!statsShown) panel.visibility = View.GONE
+            }
+        }).start()
+    }
+
+    private fun renderStats(now: ZonedDateTime, there: ZonedDateTime) {
+        val box = findViewById<LinearLayout>(R.id.stats)
+        box.removeAllViews()
+        fun item(label: String, value: String, icon: Int = 0) {
+            if (box.childCount > 0) box.addView(View(this).apply {
+                setBackgroundColor(0x33FFFFFF)
+                layoutParams = LinearLayout.LayoutParams(1, 36).apply { leftMargin = 28; rightMargin = 28 }
+            })
+            if (icon != 0) box.addView(ImageView(this).apply {
+                setImageResource(icon)
+                alpha = 0.85f
+                layoutParams = LinearLayout.LayoutParams(30, 30).apply { rightMargin = 8 }
+            })
+            if (label.isNotEmpty()) box.addView(overlayText(label, 20f, 0.7f).apply { letterSpacing = 0.08f; setPadding(0, 0, 10, 0) })
+            box.addView(overlayText(value, 30f, 1f))
+        }
+        item(config.zoneLabel.uppercase(Locale.UK), there.format(timeFmt) + if (there.toLocalDate() != now.toLocalDate()) " " + there.format(dayFmt) else "")
+        ha.humidity?.value?.let { item("", "${it.roundToInt()}%", R.drawable.ic_water_drop) }
+        ha.weather?.condition?.let { item("", conditionName(it), weatherIcon(it, now.hour)) }
+        factory.stats?.let { f ->
+            val parts = listOfNotNull(
+                if (f.working > 0) "${f.working} running" else null,
+                if (f.waiting > 0) "${f.waiting} waiting" else null,
+            ).ifEmpty { listOf("all idle") }
+            item("AGENTS", parts.joinToString(", "))
+            if (f.windows.isNotEmpty()) item("CLAUDE", f.windows.joinToString("  ") { "${it.label} ${it.usedPct}%" })
+        }
+    }
+
+    private fun overlayText(value: String, size: Float, alpha: Float) = TextView(this).apply {
+        text = value
+        textSize = size
+        includeFontPadding = false
+        setTextColor(Color.WHITE)
+        this.alpha = alpha
+        fontFeatureSettings = "tnum"
+        setShadowLayer(6f, 0f, 2f, 0xB3000000.toInt())
+    }
+
+    private fun secondZone(): ZoneId = try { ZoneId.of(config.zoneId) } catch (e: Exception) { ZoneId.of("Europe/London") }
+
+    private fun weatherIcon(condition: String, hour: Int) = when (condition) {
+        "sunny" -> R.drawable.ic_sunny
+        "clear-night" -> R.drawable.ic_clear_night
+        "partlycloudy" -> if (hour in 7..18) R.drawable.ic_partly_cloudy_day else R.drawable.ic_partly_cloudy_night
+        "cloudy", "exceptional" -> R.drawable.ic_cloud
+        "rainy" -> R.drawable.ic_rainy
+        "pouring" -> R.drawable.ic_rainy_heavy
+        "snowy" -> R.drawable.ic_weather_snowy
+        "snowy-rainy" -> R.drawable.ic_weather_mix
+        "fog" -> R.drawable.ic_foggy
+        "windy", "windy-variant" -> R.drawable.ic_air
+        "lightning", "lightning-rainy" -> R.drawable.ic_thunderstorm
+        "hail" -> R.drawable.ic_weather_hail
+        else -> R.drawable.ic_cloud
     }
 
     // ---- Dashboard -------------------------------------------------------------------

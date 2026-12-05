@@ -68,32 +68,54 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
-                android:id="@+id/zoneLabel"
-                style="@style/Overlay"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="12dp"
-                android:alpha="0.7"
-                android:letterSpacing="0.08"
-                android:textSize="22sp" />
+            <ImageView
+                android:id="@+id/insideIcon"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:alpha="0.9"
+                android:src="@drawable/ic_home" />
 
             <TextView
-                android:id="@+id/zoneTime"
+                android:id="@+id/inside"
                 style="@style/Overlay"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
                 android:textSize="48sp" />
+
+            <ImageView
+                android:id="@+id/outsideIcon"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="32dp"
+                android:alpha="0.9" />
 
             <TextView
                 android:id="@+id/outside"
                 style="@style/Overlay"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="32dp"
+                android:layout_marginStart="10dp"
                 android:textSize="48sp" />
         </LinearLayout>
     </LinearLayout>
+
+    <!-- Extra stats, shown at the top on every 5th photo -->
+    <LinearLayout
+        android:id="@+id/stats"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="32dp"
+        android:alpha="0"
+        android:background="@drawable/overlay_panel"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingBottom="16dp"
+        android:paddingEnd="32dp"
+        android:paddingStart="32dp"
+        android:paddingTop="16dp"
+        android:visibility="gone" />
 
     <include
         android:id="@+id/dashboard"
