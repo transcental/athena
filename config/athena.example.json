@@ -10,7 +10,9 @@
     "roomTemperature": "sensor.living_room_temperature",
     "roomHumidity": "sensor.living_room_humidity",
     "weather": "weather.forecast_home",
-    "calendars": ["calendar.house"]
+    "calendars": [
+      "calendar.house"
+    ]
   },
   "factory": {
     "url": "",
@@ -20,6 +22,7 @@
     "slideSeconds": 45,
     "zone": "Europe/London",
     "zoneLabel": "UK",
+    "zoneFlag": "colour",
     "nightStart": "23:00",
     "nightEnd": "07:00",
     "dashboardSeconds": 60,

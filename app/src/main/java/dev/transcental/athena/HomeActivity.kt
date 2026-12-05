@@ -55,7 +55,6 @@ class HomeActivity : Activity() {
 
     @Volatile private var dashboardVisible = false
     private var night = false
-    private var shiftStep = 0
 
     // Last fetch times, in elapsedRealtime
     private var lastPhotos = 0L
@@ -78,11 +77,12 @@ class HomeActivity : Activity() {
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
+        // Darkens the corner behind the clock; fades to nothing before the scrim view's edges
         findViewById<View>(R.id.scrim).background = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0x99000000.toInt(), 0x00000000),
+            GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0x8C000000.toInt(), 0x47000000, 0x00000000),
         ).apply {
             gradientType = GradientDrawable.RADIAL_GRADIENT
-            gradientRadius = 760f
+            gradientRadius = 660f
             setGradientCenter(0f, 1f)
         }
         setupGestures()
@@ -170,7 +170,7 @@ class HomeActivity : Activity() {
 
     private fun nextSlide() {
         if (preparing) return
-        if (queue.isEmpty()) queue = ArrayDeque(immich.photos.shuffled())
+        if (queue.isEmpty()) queue = ArrayDeque(allPhotos().shuffled())
         val photo = queue.removeFirstOrNull()
         updateEmptyState()
         if (photo == null) return
@@ -187,6 +187,14 @@ class HomeActivity : Activity() {
                 if (bmp != null) showSlide(bmp)
             }
         }
+    }
+
+    /** The Immich album, plus photos sent through AiMOR's phone app when mixAimor is on. */
+    private fun allPhotos(): List<Immich.Photo> {
+        if (!config.mixAimor) return immich.photos
+        val aimor = File("/sdcard/aimor/image").listFiles { f -> f.name.endsWith(".jpg", true) || f.name.endsWith(".png", true) }
+            ?.map { Immich.Photo("aimor:" + it.name, it) } ?: emptyList()
+        return immich.photos + aimor
     }
 
     /** Fades the new slide in over the current one, which stays opaque underneath. */
@@ -224,6 +232,7 @@ class HomeActivity : Activity() {
             !config.hasImmich -> "No photo album set up yet"
             !clockValid() -> "Waiting for the clock to be set…"
             immich.lastError != null && immich.photos.isEmpty() -> "Can't reach the photo album\n${immich.lastError}"
+            allPhotos().isNotEmpty() -> ""
             else -> "No photos yet: add some to the shared album"
         }
     }
@@ -234,13 +243,6 @@ class HomeActivity : Activity() {
         override fun run() {
             refreshText()
             updateNight()
-            // Shift the overlay a few pixels every 5 minutes so nothing burns in
-            if (LocalDateTime.now().minute % 5 == 0) {
-                shiftStep = (shiftStep + 1) % 9
-                val overlay = findViewById<View>(R.id.overlay)
-                overlay.translationX = ((shiftStep % 3) - 1) * 6f
-                overlay.translationY = ((shiftStep / 3) - 1) * 6f
-            }
             val ms = System.currentTimeMillis()
             main.postDelayed(this, 60_000 - ms % 60_000 + 50)
         }
@@ -263,7 +265,7 @@ class HomeActivity : Activity() {
 
         text(R.id.date, now.format(shortDate))
         text(R.id.time, now.format(timeFmt))
-        text(R.id.zoneLabel, config.zoneLabel.uppercase(Locale.UK))
+        showZoneLabel(R.id.zoneFlag, R.id.zoneLabel)
         text(R.id.zoneTime, there.format(timeFmt) + if (there.toLocalDate() != now.toLocalDate()) " " + there.format(dayFmt) else "")
         text(R.id.outside, outside)
 
@@ -312,7 +314,7 @@ class HomeActivity : Activity() {
     private fun renderDashboard(now: ZonedDateTime, there: ZonedDateTime) {
         text(R.id.dashTime, now.format(timeFmt))
         text(R.id.dashDate, now.format(longDate))
-        text(R.id.dashZoneLabel, config.zoneLabel.uppercase(Locale.UK))
+        showZoneLabel(R.id.dashZoneFlag, R.id.dashZoneLabel)
         text(R.id.dashZoneTime, there.format(timeFmt))
         val diffH = Duration.ofSeconds((there.offset.totalSeconds - now.offset.totalSeconds).toLong()).toMinutes() / 60.0
         val diff = (if (diffH >= 0) "+" else "−") + formatHours(abs(diffH))
@@ -455,8 +457,8 @@ class HomeActivity : Activity() {
             "athena ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
             "clock valid: ${clockValid()}   now: ${ZonedDateTime.now()}",
             "config: ${if (configFile.exists()) "loaded" else "missing (${configFile.path})"}",
-            "  immich=${c.hasImmich} ha=${c.hasHa} factory=${c.hasFactory} mixAimor=${c.mixAimor} (not built yet)",
-            "photos: ${immich.photos.size} cached, last sync ${ago(immich.lastSync)}, error: ${immich.lastError ?: "none"}",
+            "  immich=${c.hasImmich} ha=${c.hasHa} factory=${c.hasFactory} mixAimor=${c.mixAimor}",
+            "photos: ${immich.photos.size} cached (${allPhotos().size} in rotation), last sync ${ago(immich.lastSync)}, error: ${immich.lastError ?: "none"}",
             "home assistant: last sync ${ago(ha.lastSync)}, ${ha.events.size} events, error: ${ha.lastError ?: "none"}",
             "factory: ${factory.stats?.let { "ok ${ago(it.fetchedAt)}" } ?: "no data"}, error: ${factory.lastError ?: "none"}",
             "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
@@ -468,6 +470,24 @@ class HomeActivity : Activity() {
     }
 
     // ---- Helpers ---------------------------------------------------------------------
+
+    /** The second zone's flag if one is configured, otherwise its text label. */
+    private fun showZoneLabel(flagId: Int, labelId: Int) {
+        val flag = findViewById<ImageView>(flagId)
+        val res = when (config.zoneFlag) {
+            "colour" -> R.drawable.flag_uk_colour
+            else -> 0
+        }
+        if (res != 0) {
+            if (flag.tag != res) { flag.setImageResource(res); flag.tag = res }
+            flag.visibility = View.VISIBLE
+            findViewById<View>(labelId).visibility = View.GONE
+        } else {
+            flag.visibility = View.GONE
+            findViewById<View>(labelId).visibility = View.VISIBLE
+            text(labelId, config.zoneLabel.uppercase(Locale.UK))
+        }
+    }
 
     private fun text(id: Int, value: String) {
         val v = findViewById<TextView>(id)

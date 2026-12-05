@@ -1,0 +1,15 @@
+# systemd user unit: copy to ~/.config/systemd/user/ on the stats host, then
+#   systemctl --user daemon-reload && systemctl --user enable --now pictor-stats
+[Unit]
+Description=Read-only software factory stats for the athena frame
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/pictor-stats/pictor_stats.py
+Restart=always
+RestartSec=10
+Nice=10
+CPUWeight=20
+
+[Install]
+WantedBy=default.target

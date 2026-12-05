@@ -10,15 +10,15 @@ import android.graphics.RectF
 import java.io.File
 
 /**
- * Turns a preview JPEG into one ready-to-show 1280x800 bitmap, so the GPU only ever
- * fades between two screen-sized images.
- *  - Photos close to the screen's shape are cropped to fill it.
- *  - Others (portraits, panoramas) are shown whole over a blurred, darkened copy.
+ * Turns a photo into one ready-to-show 1280x800 bitmap, so the GPU only ever fades
+ * between two screen-sized images.
+ *  - Photos are shown whole over a soft blurred copy of themselves, like the stock frame
+ *    software. Only photos almost exactly the screen's shape are cropped to fill it.
  */
 object SlideComposer {
     const val WIDTH = 1280
     const val HEIGHT = 800
-    private const val MAX_CROP_LOSS = 0.12f
+    private const val MAX_CROP_LOSS = 0.03f
 
     fun compose(file: File): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -66,13 +66,13 @@ object SlideComposer {
         return out
     }
 
-    /** A tiny copy of the photo, box-blurred and stretched to fill the screen, then darkened. */
+    /** A tiny copy of the photo, blurred and stretched to fill the screen, slightly dimmed. */
     private fun drawBlurredBackground(canvas: Canvas, photo: Bitmap, paint: Paint) {
-        val small = Bitmap.createScaledBitmap(photo, 64, 40, true)
-        boxBlur(small, 3)
+        val small = Bitmap.createScaledBitmap(photo, 96, 60, true)
+        boxBlur(small, 2)
         canvas.drawBitmap(small, null, Rect(0, 0, WIDTH, HEIGHT), paint)
         small.recycle()
-        canvas.drawColor(Color.argb(105, 0, 0, 0))
+        canvas.drawColor(Color.argb(40, 0, 0, 0))
     }
 
     private fun boxBlur(bmp: Bitmap, radius: Int) {
