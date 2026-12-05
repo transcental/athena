@@ -1,3 +1,2 @@
-# Python 3.10 (quickshare-cli-py requires <3.11)
+# Python 3.10 (quickshare-cli-py requires <3.11). Images are handled by athena-hub, not here.
 quickshare-cli-py @ git+https://github.com/adityatelange/quickshare-cli-py@891c73b88720587470cec602bfe5a9cc321ef25a
-pillow==12.3.0  # last release line supporting Python 3.10; 13.x needs 3.11

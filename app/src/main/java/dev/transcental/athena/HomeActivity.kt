@@ -80,11 +80,14 @@ class HomeActivity : Activity() {
         Http.init(this)
         configFile = File(filesDir, "config.json")
         immich = Immich(filesDir)
-        inbox = Inbox(filesDir) { file, sha1 -> main.post { showShared(file, sha1) } }
+        inbox = Inbox(filesDir) { file, sha1, from -> main.post { showShared(file, sha1, from) } }
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
         setupGestures()
+        findViewById<View>(R.id.pairButton).setOnClickListener { showPairing() }
+        findViewById<View>(R.id.pairNew).setOnClickListener { fetchPairingCode() }
+        findViewById<View>(R.id.pairClose).setOnClickListener { hidePairing() }
 
         net.scheduleWithFixedDelay({ safely("data tick") { dataTick() } }, 0, 20, TimeUnit.SECONDS)
         photosNet.scheduleWithFixedDelay({ safely("photo tick") { photoTick() } }, 2, 60, TimeUnit.SECONDS)
@@ -223,7 +226,7 @@ class HomeActivity : Activity() {
         // Every 5th photo also shows the stats panel at the top
         if (slidesShown % 5 == 0) showStats() else hideStats()
         // Keep the overlay and other layers above the photos
-        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.shared, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
+        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.shared, R.id.dashboard, R.id.night, R.id.pairing, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
@@ -309,12 +312,13 @@ class HomeActivity : Activity() {
     // ---- Quick Share ---------------------------------------------------------------
 
     /** Shows a photo that was just sent with Quick Share, over whatever is on screen. */
-    private fun showShared(file: File, sha1: String) {
+    private fun showShared(file: File, sha1: String, from: String?) {
         sharedShown += sha1
         decoder.execute {
             val bmp = try { SlideComposer.compose(file) } catch (e: Throwable) { Log.w(TAG, "shared photo failed", e); null }
             main.post {
                 if (bmp == null) return@post
+                if (findViewById<View>(R.id.pairing).visibility == View.VISIBLE) return@post  // someone is pairing; don't cover the code
                 if (dashboardVisible) hideDashboard()
                 findViewById<View>(R.id.diagnostics).visibility = View.GONE
                 if (night) {
@@ -326,7 +330,8 @@ class HomeActivity : Activity() {
                 }
                 showSlide(bmp)
                 hideStats()
-                findViewById<View>(R.id.shared).apply {
+                findViewById<TextView>(R.id.shared).apply {
+                    text = if (from != null) "From $from" else "Just shared"
                     animate().cancel()
                     visibility = View.VISIBLE
                     alpha = 0f
@@ -339,6 +344,42 @@ class HomeActivity : Activity() {
                 main.postDelayed(slideTick, config.slideSeconds * 1000L)
             }
         }
+    }
+
+    // ---- Pairing -----------------------------------------------------------------------
+
+    private val hidePairingRunnable = Runnable { hidePairing() }
+
+    private fun showPairing() {
+        if (!config.hasHub) return
+        main.removeCallbacks(hideDashboardRunnable)
+        findViewById<View>(R.id.pairing).visibility = View.VISIBLE
+        fetchPairingCode()
+    }
+
+    private fun fetchPairingCode() {
+        text(R.id.pairNote, "Getting a code…")
+        net.execute {
+            val result = try { Result.success(Pairing.newCode(config)) } catch (e: Exception) { Result.failure(e) }
+            main.post {
+                result.onSuccess { code ->
+                    findViewById<ImageView>(R.id.pairQr).setImageBitmap(Pairing.qr(code.url, 368))
+                    text(R.id.pairCode, code.code.chunked(4).joinToString(" "))
+                    val until = java.time.Instant.ofEpochMilli(code.expiresAt).atZone(ZoneId.systemDefault()).format(timeFmt)
+                    text(R.id.pairNote, "Works once, until $until")
+                    main.removeCallbacks(hidePairingRunnable)
+                    main.postDelayed(hidePairingRunnable, code.expiresAt - System.currentTimeMillis())
+                }.onFailure { text(R.id.pairNote, it.message ?: "Couldn't get a code") }
+            }
+        }
+    }
+
+    private fun hidePairing() {
+        main.removeCallbacks(hidePairingRunnable)
+        findViewById<View>(R.id.pairing).visibility = View.GONE
+        findViewById<ImageView>(R.id.pairQr).setImageDrawable(null)
+        text(R.id.pairCode, "")
+        if (dashboardVisible) main.postDelayed(hideDashboardRunnable, config.dashboardSeconds * 1000L)
     }
 
     // ---- Stats panel (every 5th photo) -----------------------------------------------
@@ -595,7 +636,7 @@ class HomeActivity : Activity() {
             "photos: ${immich.photos.size} cached (${allPhotos().size} in rotation), last sync ${ago(immich.lastSync)}, error: ${immich.lastError ?: "none"}",
             "home assistant: last sync ${ago(ha.lastSync)}, ${ha.events.size} events, error: ${ha.lastError ?: "none"}",
             "factory: ${factory.stats?.let { "ok ${ago(it.fetchedAt)}" } ?: "no data"}, error: ${factory.lastError ?: "none"}",
-            "quick share inbox: ${if (c.hasInbox) (if (inbox.connected) "connected" else "not connected") else "not set up"}, error: ${inbox.lastError ?: "none"}",
+            "hub inbox: ${if (c.hasHub) (if (inbox.connected) "connected" else "not connected") else "not set up"}, error: ${inbox.lastError ?: "none"}",
             "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
             "",
             "Tap to close.",

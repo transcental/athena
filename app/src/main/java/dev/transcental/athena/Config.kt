@@ -21,8 +21,8 @@ data class Config(
     val calendars: List<String>,
     val factoryUrl: String,
     val factoryProxy: String,
-    val inboxUrl: String,
-    val inboxProxy: String,
+    val hubUrl: String,
+    val hubToken: String,
     val slideSeconds: Int,
     val zoneId: String,
     val zoneLabel: String,
@@ -34,7 +34,7 @@ data class Config(
     val hasImmich get() = immichUrl.isNotEmpty() && immichApiKey.isNotEmpty() && immichAlbumId.isNotEmpty()
     val hasHa get() = haUrl.isNotEmpty() && haToken.isNotEmpty()
     val hasFactory get() = factoryUrl.isNotEmpty()
-    val hasInbox get() = inboxUrl.isNotEmpty()
+    val hasHub get() = hubUrl.isNotEmpty() && hubToken.isNotEmpty()
 
     fun isNight(now: LocalTime): Boolean =
         if (nightStart <= nightEnd) now >= nightStart && now < nightEnd
@@ -47,7 +47,7 @@ data class Config(
             val ha = root.optJSONObject("ha") ?: JSONObject()
             val factory = root.optJSONObject("factory") ?: JSONObject()
             val display = root.optJSONObject("display") ?: JSONObject()
-            val inbox = root.optJSONObject("inbox") ?: JSONObject()
+            val hub = root.optJSONObject("hub") ?: JSONObject()
             val calendars = ha.optJSONArray("calendars")
             return Config(
                 immichUrl = immich.optString("url").trimEnd('/'),
@@ -61,8 +61,8 @@ data class Config(
                 calendars = (0 until (calendars?.length() ?: 0)).map { calendars!!.getString(it) },
                 factoryUrl = factory.optString("url"),
                 factoryProxy = factory.optString("proxy"),
-                inboxUrl = inbox.optString("url").trimEnd('/'),
-                inboxProxy = inbox.optString("proxy", factory.optString("proxy")),
+                hubUrl = hub.optString("url").trimEnd('/'),
+                hubToken = hub.optString("token"),
                 slideSeconds = display.optInt("slideSeconds", 45).coerceIn(10, 600),
                 zoneId = display.optString("zone", "Europe/London"),
                 zoneLabel = display.optString("zoneLabel", "UK"),

@@ -18,9 +18,9 @@
     "url": "",
     "proxy": "127.0.0.1:1056"
   },
-  "inbox": {
-    "url": "http://receiver-host:8788",
-    "proxy": "127.0.0.1:1056"
+  "hub": {
+    "url": "https://athena.example.com",
+    "token": "FRAME_TOKEN_FROM_THE_HUB"
   },
   "display": {
     "slideSeconds": 45,

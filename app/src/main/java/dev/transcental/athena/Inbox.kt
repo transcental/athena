@@ -1,17 +1,18 @@
 package dev.transcental.athena
 
 import android.util.Log
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 
 /**
- * Photos sent to the frame with Quick Share. The receiver (server/frame_drop.py) holds a
- * long-poll open; when a photo arrives it answers straight away and the frame downloads a
- * screen-sized copy, so the photo can be shown within a second or two. The original goes
- * to the Immich album separately.
+ * Photos sent to the frame (from the companion app, the visitor page or Quick Share), via
+ * athena-hub. The hub holds a long-poll open; when a photo arrives it answers straight away
+ * and the frame downloads the hub's screen-sized copy, so the photo shows within a second or
+ * two. The original reaches the Immich album separately.
  */
-class Inbox(dir: File, private val onPhoto: (file: File, sha1: String) -> Unit) {
+class Inbox(dir: File, private val onPhoto: (file: File, sha1: String, from: String?) -> Unit) {
     private val inbox = File(dir, "inbox").apply { mkdirs() }
 
     @Volatile var lastError: String? = null; private set
@@ -23,29 +24,30 @@ class Inbox(dir: File, private val onPhoto: (file: File, sha1: String) -> Unit) 
         var backoff = 5_000L
         while (!Thread.currentThread().isInterrupted) {
             val c = config()
-            if (!c.hasInbox || !ready()) {
+            if (!c.hasHub || !ready()) {
                 connected = false
                 Thread.sleep(10_000)
                 continue
             }
             try {
-                val client = Http.longPoll(c.inboxProxy)
-                val json = client.newCall(Request.Builder().url("${c.inboxUrl}/v1/inbox?after=$after").build()).execute().use { r ->
+                val client = Http.longPoll("")
+                val json = get(client, c, "/v1/frame/inbox?after=$after").use { r ->
                     if (!r.isSuccessful) throw RuntimeException("inbox HTTP ${r.code}")
                     JSONObject(r.body.string())
                 }
                 connected = true
                 lastError = null
                 backoff = 5_000L
-                val items = json.getJSONArray("items")
+                val items = json.optJSONArray("items")
                 // The first answer only tells us where the inbox is; don't replay old photos
-                if (after >= 0) {
+                if (after >= 0 && items != null) {
                     for (i in 0 until items.length()) {
                         val item = items.getJSONObject(i)
                         val sha1 = item.getString("sha1")
                         val file = File(inbox, "$sha1.jpg")
-                        if (!file.exists()) download(client, "${c.inboxUrl}${item.getString("url")}", file)
-                        onPhoto(file, sha1)
+                        if (!file.exists()) download(client, c, item.getString("url"), file)
+                        val from = item.optJSONObject("from")?.optString("name")?.takeIf { it.isNotEmpty() }
+                        onPhoto(file, sha1, from)
                     }
                 }
                 after = maxOf(after, json.getLong("seq"))
@@ -62,8 +64,11 @@ class Inbox(dir: File, private val onPhoto: (file: File, sha1: String) -> Unit) 
         }
     }
 
-    private fun download(client: okhttp3.OkHttpClient, url: String, target: File) {
-        client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+    private fun get(client: OkHttpClient, c: Config, path: String) =
+        client.newCall(Request.Builder().url(c.hubUrl + path).header("Authorization", "Bearer ${c.hubToken}").build()).execute()
+
+    private fun download(client: OkHttpClient, c: Config, path: String, target: File) {
+        get(client, c, path).use { r ->
             if (!r.isSuccessful) throw RuntimeException("inbox photo HTTP ${r.code}")
             val tmp = File(target.path + ".part")
             tmp.outputStream().use { r.body.byteStream().copyTo(it) }

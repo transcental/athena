@@ -167,6 +167,101 @@
             android:textSize="48sp" />
     </LinearLayout>
 
+    <!-- Pairing: a QR code and code for the companion app or the visitor upload page -->
+    <LinearLayout
+        android:id="@+id/pairing"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF0F1115"
+        android:clickable="true"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingEnd="80dp"
+        android:paddingStart="80dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/pairQr"
+            android:layout_width="400dp"
+            android:layout_height="400dp"
+            android:background="#FFFFFFFF"
+            android:padding="16dp" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="56dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Dash"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Share to the frame"
+                android:textSize="40sp" />
+
+            <TextView
+                style="@style/Dash.Muted"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:lineSpacingExtra="6dp"
+                android:text="Scan with your phone's camera to send photos from the browser, or enter the code in the athena app to join the household."
+                android:textSize="24sp" />
+
+            <TextView
+                android:id="@+id/pairCode"
+                style="@style/Dash"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="32dp"
+                android:fontFamily="monospace"
+                android:letterSpacing="0.15"
+                android:textSize="64sp" />
+
+            <TextView
+                android:id="@+id/pairNote"
+                style="@style/Dash.Muted"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:textSize="22sp" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="32dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/pairNew"
+                    style="@style/Dash"
+                    android:layout_width="wrap_content"
+                    android:layout_height="56dp"
+                    android:background="@drawable/card"
+                    android:gravity="center"
+                    android:paddingEnd="24dp"
+                    android:paddingStart="24dp"
+                    android:text="New code"
+                    android:textSize="22sp" />
+
+                <TextView
+                    android:id="@+id/pairClose"
+                    style="@style/Dash"
+                    android:layout_width="wrap_content"
+                    android:layout_height="56dp"
+                    android:layout_marginStart="16dp"
+                    android:background="@drawable/card"
+                    android:gravity="center"
+                    android:paddingEnd="24dp"
+                    android:paddingStart="24dp"
+                    android:text="Done"
+                    android:textSize="22sp" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
     <TextView
         android:id="@+id/status"
         style="@style/Overlay"
