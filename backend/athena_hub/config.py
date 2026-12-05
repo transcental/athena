@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,8 @@ class Settings:
     # Clients created at startup from token hashes, so no shell in the container is needed:
     # JSON list of {"kind": "frame"|"receiver"|"agent", "name": ..., "sha256": <sha256 of the token>}
     bootstrap_clients: str = ""
+    # People (by id) who may manage devices and frame settings, from any of their phones or browsers
+    admin_persons: frozenset[int] = frozenset()
 
     max_photo_bytes: int = 40 * 1024 * 1024
     min_free_bytes: int = 5 * 1024 ** 3
@@ -27,6 +30,24 @@ class Settings:
     web_photos_per_day: int = 200
     keep_display: int = 50
     inbox_hold_seconds: float = 45.0
+    # A client's uploads run one at a time; a second one waits this long for its turn
+    upload_wait_seconds: float = 60.0
+
+    @property
+    def origin(self) -> str:
+        parts = urlsplit(self.public_url)
+        return f"{parts.scheme}://{parts.netloc}"
+
+    @property
+    def rp_id(self) -> str:
+        """WebAuthn relying party: passkeys are bound to the public host."""
+        return urlsplit(self.public_url).hostname or "localhost"
+
+    @property
+    def secure_cookies(self) -> bool:
+        # Plain http only for local testing; browsers drop Secure cookies there
+        parts = urlsplit(self.public_url)
+        return not (parts.scheme == "http" and parts.hostname == "localhost")
 
     @property
     def immich_enabled(self) -> bool:
@@ -47,4 +68,10 @@ def from_env() -> Settings:
         signal_from=env("ATHENA_SIGNAL_FROM", ""),
         signal_to=env("ATHENA_SIGNAL_TO", ""),
         bootstrap_clients=env("ATHENA_BOOTSTRAP_CLIENTS", ""),
+        admin_persons=parse_ids(env("ATHENA_ADMIN_PERSONS", "")),
     )
+
+
+def parse_ids(value: str) -> frozenset[int]:
+    """Comma-separated person ids. A typo fails startup rather than silently dropping an admin."""
+    return frozenset(int(part) for part in value.split(",") if part.strip())

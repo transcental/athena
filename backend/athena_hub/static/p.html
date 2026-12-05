@@ -11,6 +11,8 @@
   p { color: #9aa3af; }
   input[type=text] { width: 100%; box-sizing: border-box; font-size: 22px; letter-spacing: 3px; padding: 12px; border-radius: 12px; border: 1px solid #333; background: #1a1d24; color: inherit; text-transform: uppercase; }
   button, label.pick { display: block; width: 100%; box-sizing: border-box; margin-top: 16px; padding: 14px; font-size: 18px; border: 0; border-radius: 12px; background: #7aa2f7; color: #0f1115; text-align: center; cursor: pointer; }
+  button.secondary { background: #1a1d24; color: #eceff4; border: 1px solid #2a2e37; }
+  .small { font-size: 15px; margin-top: 16px; }
   #status { margin-top: 16px; min-height: 1.5em; }
   .hidden { display: none; }
 </style>
@@ -19,9 +21,11 @@
 <main>
   <h1>Send photos to the frame</h1>
   <section id="code-step">
-    <p>Enter the code shown on the frame.</p>
+    <p id="code-hint">Enter the code shown on the frame.</p>
     <input id="code" type="text" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false">
-    <button id="start">Continue</button>
+    <button id="start">Just send photos</button>
+    <button id="join" class="secondary">Join the household</button>
+    <p class="small">Live here? Joining lets you see what you've sent, send feedback and log back in with a passkey. Just visiting? Send photos: no account, and it ends after a day.</p>
   </section>
   <section id="upload-step" class="hidden">
     <p>Pick photos. They appear on the frame straight away.</p>

@@ -109,7 +109,8 @@ async def maybe_alert(settings, db_path: Path, last_alert):
 
 def cleanup(settings, db_path: Path) -> None:
     """Retention: originals 24 h after upload (7 days if the upload failed for good), display copies beyond
-    the newest 50, feedback 30 days after it was handled, calendars from phones that stopped syncing a week ago."""
+    the newest 50, feedback 30 days after it was handled, calendars from phones that stopped syncing a week ago,
+    and dead browser sessions and passkey challenges."""
     tmp = Path(settings.data_dir) / "tmp"
     if tmp.exists():
         for f in tmp.iterdir():
@@ -126,6 +127,8 @@ def cleanup(settings, db_path: Path) -> None:
                 Path(row["screenshot_path"]).unlink(missing_ok=True)
             conn.execute("UPDATE feedback SET text=NULL, screenshot_path=NULL WHERE id=?", (row["id"],))
         conn.execute("DELETE FROM calendars WHERE last_synced_at < ?", (iso(now() - timedelta(days=7)),))
+        conn.execute("DELETE FROM sessions WHERE expires_at < ? OR revoked_at < ?", (iso(now()), iso(now() - timedelta(days=1))))
+        conn.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?", (iso(now()),))
         cutoff = iso(now() - timedelta(hours=24))
         for row in conn.execute("SELECT id, original_path FROM photos WHERE immich_status='uploaded' AND original_path IS NOT NULL"
                                 " AND uploaded_at < ?", (cutoff,)).fetchall():

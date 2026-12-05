@@ -36,10 +36,27 @@ async function upload(files) {
   status(sent === files.length ? `Sent ${sent} photo${sent === 1 ? "" : "s"} to the frame.` : `Sent ${sent} of ${files.length}.`);
 }
 
-$("code").value = decodeURIComponent(location.hash.slice(1));
+// The frame's QR link lands here with the code in the fragment. A code is single use, so the visitor chooses first:
+// a one-day upload session here, or joining the household on the dashboard. #send=CODE (from the dashboard) skips the choice.
+// The URL fragment, decoded. A malformed escape (say #%E0) reads as no code rather than stopping the page.
+function readFragment() {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+const fragment = readFragment();
+const sendNow = fragment.startsWith("send=");
+$("code").value = fragment.replace(/^send=/, "");
 // Keep the code out of history and anything the URL gets shared to
 history.replaceState(null, "", location.pathname);
 $("start").addEventListener("click", start);
+$("join").addEventListener("click", () => {
+  const code = $("code").value.trim();
+  location.href = code ? `/dashboard#${encodeURIComponent(code)}` : "/dashboard";
+});
 $("files").addEventListener("change", (e) => upload([...e.target.files]));
 if (token) showUpload();
-else if ($("code").value) start();
+else if ($("code").value && sendNow) start();
+else if ($("code").value) $("code-hint").textContent = "You've scanned the frame's code. Do you live here, or are you just sending photos?";

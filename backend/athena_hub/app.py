@@ -1,4 +1,4 @@
-"""HTTP API for phones, visitors, the frame, the Quick Share receiver and the feedback agent."""
+"""HTTP API for phones, browsers, visitors, the frame, the Quick Share receiver and the feedback agent."""
 import asyncio
 import hashlib
 import ipaddress
@@ -7,6 +7,7 @@ import logging
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -21,13 +22,21 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, db, images, immich
+from . import auth, db, images, immich, web
 from .config import Settings, from_env
 from .notify import alert
 
 log = logging.getLogger("athena.http")
 STATIC = Path(__file__).parent / "static"
 TOKEN_RE = re.compile(r"ath_[a-z]+_[A-Za-z0-9_-]+")
+SESSION_COOKIE = "athena_session"
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+# The visitor page and the dashboard: nothing but our own files, never framed
+PAGE_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline';"
+                               " script-src 'self'; frame-ancestors 'none'",
+    "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
+ASSET_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
 class Redact(logging.Filter):
@@ -40,6 +49,8 @@ class Redact(logging.Filter):
         return True
 
 
+# Uploads from one client queue for their turn; past this many waiting, more are turned away at once
+MAX_WAITING_UPLOADS = 8
 # Request body caps, enforced before routing (so before auth and before anything is parsed)
 BODY_CAPS = {"/v1/photos": 41 * 1024 * 1024, "/v1/feedback": 6 * 1024 * 1024, "/v1/me/calendar-snapshot": 512 * 1024}
 DEFAULT_BODY_CAP = 64 * 1024
@@ -99,6 +110,37 @@ def ip_key(request: Request) -> str:
     return host
 
 
+class WindowLimit:
+    """At most `limit` hits per key in any `window` seconds. Keys that have gone quiet are swept out once there are
+    `max_keys` of them, so memory stays bounded however many addresses turn up."""
+
+    def __init__(self, limit: int, window: float, max_keys: int = 10_000):
+        self.limit, self.window, self.max_keys = limit, window, max_keys
+        self.hits: dict[str, deque] = {}
+
+    def hit(self, key: str) -> bool:
+        """Counts a hit, or returns False (and counts nothing) if the key is over its limit."""
+        now = time.monotonic()
+        q = self.hits.get(key)
+        if q is None:
+            if len(self.hits) >= self.max_keys:
+                self._sweep(now)
+            q = self.hits[key] = deque()
+        while q and q[0] <= now - self.window:
+            q.popleft()
+        if len(q) >= self.limit:
+            return False
+        q.append(now)
+        return True
+
+    def _sweep(self, now: float) -> None:
+        for key in [k for k, q in self.hits.items() if not q or q[-1] <= now - self.window]:
+            del self.hits[key]
+        if len(self.hits) >= self.max_keys:
+            # Every key is live: a flood from more addresses than we track. Forget them rather than grow.
+            self.hits.clear()
+
+
 def clean_name(value: str, limit: int) -> str:
     return "".join(ch for ch in value if ch.isprintable()).strip()[:limit] or "?"
 
@@ -113,6 +155,21 @@ class PairRequest(BaseModel):
 
 class CodeRequest(BaseModel):
     code: str = Field(max_length=20)
+
+
+class WebPairRequest(BaseModel):
+    code: str = Field(max_length=20)
+    personName: str = Field(min_length=1, max_length=40)
+    deviceName: str = Field(min_length=1, max_length=60)
+
+
+class CredentialRequest(BaseModel):
+    credential: dict
+
+
+class FeedbackStatus(BaseModel):
+    status: str = Field(pattern="^(triaged|building|shipped|declined)$")
+    note: str | None = Field(default=None, max_length=300)
 
 
 class MeUpdate(BaseModel):
@@ -142,6 +199,16 @@ class Snapshot(BaseModel):
     events: list[SnapshotEvent] = Field(max_length=500)
 
 
+def check_admins(c, admin_persons: frozenset[int]) -> None:
+    """Person ids are handed out in order, so an admin id nobody has yet would make the next person to pair an admin.
+    Refuse to start instead."""
+    known = {r[0] for r in c.execute("SELECT id FROM people")}
+    if missing := sorted(admin_persons - known):
+        raise RuntimeError(f"ATHENA_ADMIN_PERSONS has person ids nobody has yet: {missing}. The next person to pair would get"
+                           " that id and be an admin. Leave it empty until you have paired, then read your person id from"
+                           " `python -m athena_hub.admin clients` or the dashboard's You tab.")
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or from_env()
     data = Path(settings.data_dir)
@@ -150,12 +217,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     inbox_cond = asyncio.Condition()
     long_polls: dict[str, asyncio.Event] = {}
-    uploading: set[str] = set()
+    # Per-client upload turns: {client id: [lock, requests holding or waiting for it]}. An entry goes when its last
+    # request does, so only clients with an upload in flight take any memory.
+    upload_turns: dict[str, list] = {}
     # One full-size decode at a time keeps peak memory to a single photo
     decode_slots = asyncio.Semaphore(1)
     failures_by_ip: dict[str, deque] = defaultdict(deque)
     all_failures: deque = deque()
     sending_feedback: set[str] = set()
+    # Passkey login options need no auth, and each one is a challenge we hold for five minutes
+    login_options_by_ip = WindowLimit(20, 300)
     stop = asyncio.Event()
 
     @asynccontextmanager
@@ -168,6 +239,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for h in logging.getLogger().handlers + logging.getLogger("uvicorn.error").handlers:
             h.addFilter(Redact())
         db.migrate(db_path)
+        with db.closing(conn()) as c:
+            check_admins(c, settings.admin_persons)
         with db.closing(conn()) as c, db.transaction(c):
             auth.bootstrap(c, settings.bootstrap_clients)
         task = asyncio.create_task(immich.worker(settings, db_path, stop))
@@ -199,10 +272,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     def require(scope: str):
+        """A bearer token, or else the browser's session cookie."""
         def dependency(request: Request, authorization: str = Header(default="")):
             token = authorization.removeprefix("Bearer ").strip()
+            cookie = request.cookies.get(SESSION_COOKIE, "")
+            if not token and cookie:
+                csrf(request)
             with db.closing(conn()) as c:
-                client = auth.lookup(c, token)
+                if token:
+                    client = auth.lookup(c, token)
+                else:
+                    client = auth.lookup_session(c, cookie) if cookie else None
                 if client is None or not auth.has_scope(client, scope):
                     raise HTTPException(401, "unauthorized")
                 c.execute("UPDATE clients SET last_seen_at = ? WHERE id = ?", (auth.iso(auth.now()), client["id"]))
@@ -210,6 +290,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request.state.kind = client["kind"]
             return client
         return dependency
+
+    def csrf(request: Request) -> None:
+        """Browsers send the cookie on cross-site requests too, but can't add a custom header to them without a CORS
+        preflight, which this server never grants."""
+        if request.method not in SAFE_METHODS and request.headers.get("x-athena") != "1":
+            raise HTTPException(403, "csrf")
+
+    def is_admin(client) -> bool:
+        return client["person_id"] is not None and client["person_id"] in settings.admin_persons
+
+    def require_admin(client=Depends(require("me"))):
+        if not is_admin(client):
+            raise HTTPException(403, "forbidden")
+        return client
+
+    def set_session(response: Response, token: str) -> None:
+        response.set_cookie(SESSION_COOKIE, token, max_age=auth.SESSION_DAYS * 86400, path="/", secure=settings.secure_cookies,
+                            httponly=True, samesite="strict")
+
+    def clear_session(response: Response) -> None:
+        response.delete_cookie(SESSION_COOKIE, path="/", secure=settings.secure_cookies, httponly=True, samesite="strict")
+
+    def person_of(c, person_id):
+        row = c.execute("SELECT id, name, colour FROM people WHERE id = ?", (person_id,)).fetchone()
+        return dict(row) if row else None
+
+    @asynccontextmanager
+    async def upload_turn(cid: str):
+        """One upload per client at a time. iOS background sessions can send several at once over HTTP/2, so a request
+        that finds another in flight waits its turn (unread body and all) instead of failing."""
+        entry = upload_turns.setdefault(cid, [asyncio.Lock(), 0])
+        if entry[1] >= MAX_WAITING_UPLOADS:
+            raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "10"})
+        entry[1] += 1
+        try:
+            try:
+                await asyncio.wait_for(entry[0].acquire(), settings.upload_wait_seconds)
+            except TimeoutError:
+                raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "10"})
+            try:
+                yield
+            finally:
+                entry[0].release()
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del upload_turns[cid]
+
+    app.state.upload_turns = upload_turns
 
     def prune(q: deque, window: float) -> None:
         cutoff = time.monotonic() - window
@@ -259,14 +388,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/p")
     def visitor_page():
-        return FileResponse(STATIC / "p.html", headers={
-            "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline';"
-                                       " script-src 'self'; frame-ancestors 'none'",
-            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+        return FileResponse(STATIC / "p.html", headers=PAGE_HEADERS)
 
     @app.get("/p.js")
     def visitor_js():
-        return FileResponse(STATIC / "p.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
+        return FileResponse(STATIC / "p.js", media_type="text/javascript", headers=ASSET_HEADERS)
+
+    @app.get("/dashboard")
+    def dashboard_page():
+        return FileResponse(STATIC / "dashboard.html", headers=PAGE_HEADERS)
+
+    @app.get("/dashboard/app.js")
+    def dashboard_js():
+        return FileResponse(STATIC / "dashboard.js", media_type="text/javascript", headers=ASSET_HEADERS)
+
+    @app.get("/dashboard/app.css")
+    def dashboard_css():
+        return FileResponse(STATIC / "dashboard.css", media_type="text/css", headers=ASSET_HEADERS)
 
     @app.post("/v1/pair", status_code=201)
     async def pair(body: PairRequest, request: Request):
@@ -279,13 +417,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     client_id, token = auth.create_client(c, "phone", clean_name(body.deviceName, 60), person_id, body.platform,
                                                           clean_name(body.appVersion, 20))
                     auth.audit(c, frame_id, "pair", client_id)
-                    person = c.execute("SELECT id, name, colour FROM people WHERE id = ?", (person_id,)).fetchone()
+                    person = person_of(c, person_id)
             except HTTPException:
                 record_failure(request)
                 raise
         await alert(settings, "athena: new phone paired",
                     f"New {body.platform or 'phone'} client {client_id} paired. Revoke: python -m athena_hub.admin revoke {client_id}")
-        return {"token": token, "clientId": client_id, "person": dict(person)}
+        return {"token": token, "clientId": client_id, "person": person, "isAdmin": person_id in settings.admin_persons}
 
     @app.post("/v1/web/session", status_code=201)
     async def web_session(body: CodeRequest, request: Request):
@@ -304,13 +442,107 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await alert(settings, "athena: visitor upload session", "Someone opened the visitor upload page with the frame's code.")
         return {"token": token, "expiresAt": expires}
 
+    # ---- Browsers -------------------------------------------------------------------
+
+    @app.post("/v1/web/pair", status_code=201, dependencies=[Depends(csrf)])
+    async def web_pair(body: WebPairRequest, request: Request, response: Response):
+        check_guessing(request)
+        with db.closing(conn()) as c:
+            try:
+                with db.transaction(c):
+                    frame_id = redeem_code(c, body.code)
+                    person_id = auth.create_person(c, clean_name(body.personName, 40))
+                    # The bearer token is thrown away: browsers only ever hold a session cookie
+                    client_id, _ = auth.create_client(c, "browser", clean_name(body.deviceName, 60), person_id, "web")
+                    session = auth.create_session(c, client_id)
+                    auth.audit(c, frame_id, "web_pair", client_id)
+                    person = person_of(c, person_id)
+            except HTTPException:
+                record_failure(request)
+                raise
+        set_session(response, session)
+        await alert(settings, "athena: new browser paired",
+                    f"New browser client {client_id} paired. Revoke: python -m athena_hub.admin revoke {client_id}")
+        return {"clientId": client_id, "person": person, "isAdmin": person_id in settings.admin_persons}
+
+    @app.post("/v1/web/passkey/register/options")
+    def passkey_register_options(client=Depends(require("dashboard"))):
+        with db.closing(conn()) as c, db.transaction(c):
+            person = c.execute("SELECT id, name, webauthn_user_id FROM people WHERE id = ?", (client["person_id"],)).fetchone()
+            if person is None:
+                raise HTTPException(400, "no_person")
+            # One random WebAuthn user id per person, so re-registering on the same authenticator replaces the old passkey
+            user_id = person["webauthn_user_id"]
+            if not user_id:
+                user_id = web.bytes_to_base64url(secrets.token_bytes(32))
+                c.execute("UPDATE people SET webauthn_user_id = ? WHERE id = ?", (user_id, person["id"]))
+            exclude = [r[0] for r in c.execute("SELECT credential_id FROM passkeys WHERE person_id = ?", (person["id"],))]
+            challenge = web.store_challenge(c, "register", client["id"])
+        return Response(web.registration_options(settings, challenge, user_id, person["name"], exclude),
+                        media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.post("/v1/web/passkey/register/verify", status_code=201)
+    def passkey_register_verify(body: CredentialRequest, client=Depends(require("dashboard"))):
+        with db.closing(conn()) as c:
+            with db.transaction(c):
+                challenge = web.take_challenge(c, body.credential, "register", client["id"])
+            verified = web.verify_registration(settings, body.credential, challenge)
+            try:
+                with db.transaction(c):
+                    c.execute("INSERT INTO passkeys (credential_id, client_id, person_id, public_key, sign_count, created_at) VALUES (?,?,?,?,?,?)",
+                              (web.bytes_to_base64url(verified.credential_id), client["id"], client["person_id"],
+                               verified.credential_public_key, verified.sign_count, auth.iso(auth.now())))
+                    auth.audit(c, client["id"], "passkey_register", client["id"])
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, "already_registered")
+        return Response(status_code=201)
+
+    @app.post("/v1/web/passkey/login/options", dependencies=[Depends(csrf)])
+    def passkey_login_options(request: Request):
+        if not login_options_by_ip.hit(ip_key(request)):
+            raise HTTPException(429, "rate_limited", headers={"Retry-After": "60"})
+        with db.closing(conn()) as c, db.transaction(c):
+            challenge = web.store_challenge(c, "login")
+        return Response(web.login_options(settings, challenge), media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.post("/v1/web/passkey/login/verify", dependencies=[Depends(csrf)])
+    def passkey_login_verify(body: CredentialRequest, response: Response):
+        cred_id = web.credential_id(body.credential)
+        with db.closing(conn()) as c:
+            with db.transaction(c):
+                challenge = web.take_challenge(c, body.credential, "login")
+            # The session belongs to the browser that registered the passkey, so revoking that browser shuts this out too
+            row = c.execute("SELECT pk.client_id, pk.public_key, pk.sign_count, cl.person_id, pe.webauthn_user_id FROM passkeys pk"
+                            " JOIN clients cl ON cl.id = pk.client_id JOIN people pe ON pe.id = cl.person_id"
+                            " WHERE pk.credential_id = ? AND cl.revoked_at IS NULL", (cred_id,)).fetchone()
+            handle = web.user_handle(body.credential)
+            if row is None or (handle is not None and handle != row["webauthn_user_id"]):
+                raise web.bad_credential()
+            sign_count = web.verify_login(settings, body.credential, challenge, row["public_key"], row["sign_count"])
+            with db.transaction(c):
+                c.execute("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE credential_id = ?", (sign_count, auth.iso(auth.now()), cred_id))
+                session = auth.create_session(c, row["client_id"])
+                auth.audit(c, row["client_id"], "passkey_login", row["client_id"])
+                person = person_of(c, row["person_id"])
+        set_session(response, session)
+        return {"clientId": row["client_id"], "person": person, "isAdmin": row["person_id"] in settings.admin_persons}
+
+    @app.post("/v1/web/logout", status_code=204, dependencies=[Depends(csrf)])
+    def logout(request: Request):
+        if token := request.cookies.get(SESSION_COOKIE):
+            with db.closing(conn()) as c:
+                auth.end_session(c, token)
+        response = Response(status_code=204)
+        clear_session(response)
+        return response
+
     # ---- Phones ---------------------------------------------------------------------
 
     @app.get("/v1/me")
     def me(client=Depends(require("me"))):
         with db.closing(conn()) as c:
-            person = c.execute("SELECT id, name, colour FROM people WHERE id = ?", (client["person_id"],)).fetchone()
-        return {"clientId": client["id"], "deviceName": client["name"], "person": dict(person) if person else None}
+            person = person_of(c, client["person_id"])
+        return {"clientId": client["id"], "deviceName": client["name"], "person": person, "isAdmin": is_admin(client)}
 
     @app.patch("/v1/me")
     def update_me(body: MeUpdate, client=Depends(require("me"))):
@@ -324,14 +556,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/v1/me", status_code=204)
     def unpair(client=Depends(require("me"))):
         with db.closing(conn()) as c, db.transaction(c):
-            c.execute("DELETE FROM calendars WHERE client_id = ?", (client["id"],))
-            c.execute("UPDATE clients SET revoked_at = ? WHERE id = ?", (auth.iso(auth.now()), client["id"]))
-            auth.audit(c, client["id"], "unpair", client["id"])
+            auth.revoke_client(c, client["id"], client["id"], "unpair")
+        response = Response(status_code=204)
+        if client["kind"] == "browser":
+            clear_session(response)
+        return response
+
+    def my_photo(c, client, photo_id: str):
+        """A photo the caller may manage: sent from any of their person's devices, or any photo for an admin.
+        Anything else looks missing."""
+        row = c.execute("SELECT * FROM photos WHERE id = ?", (photo_id,)).fetchone()
+        if row is None or not (is_admin(client) or (client["person_id"] is not None and row["person_id"] == client["person_id"])):
+            raise HTTPException(404, "not_found")
+        return row
+
+    @app.get("/v1/me/photos")
+    def my_photos(limit: int = 50, client=Depends(require("me"))):
+        with db.closing(conn()) as c:
+            rows = c.execute("SELECT id, seq, received_at, immich_status, hidden_at FROM photos WHERE person_id = ? ORDER BY seq DESC LIMIT ?",
+                             (client["person_id"], max(1, min(limit, 200)))).fetchall()
+        return {"items": [{"id": r["id"], "seq": r["seq"], "receivedAt": r["received_at"], "immich": r["immich_status"],
+                           "hidden": r["hidden_at"] is not None, "thumbUrl": f"/v1/me/photos/{r['id']}/thumb.jpg"} for r in rows]}
+
+    @app.get("/v1/me/photos/{photo_id}/thumb.jpg")
+    async def my_photo_thumb(photo_id: str, client=Depends(require("me"))):
+        with db.closing(conn()) as c:
+            row = my_photo(c, client, photo_id)
+        # Display copies beyond the newest few are deleted by retention, and the thumbnail goes with them
+        if not row["display_path"] or not Path(row["display_path"]).exists():
+            raise HTTPException(404, "not_found")
+        try:
+            jpeg = await run_in_threadpool(images.thumbnail, row["display_path"])
+        except Exception:
+            raise HTTPException(404, "not_found")
+        return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.post("/v1/me/photos/{photo_id}/hide", status_code=204)
+    def my_photo_hide(photo_id: str, client=Depends(require("me"))):
+        with db.closing(conn()) as c, db.transaction(c):
+            my_photo(c, client, photo_id)
+            c.execute("UPDATE photos SET hidden_at = coalesce(hidden_at, ?) WHERE id = ?", (auth.iso(auth.now()), photo_id))
+            auth.audit(c, client["id"], "hide", photo_id)
         return Response(status_code=204)
+
+    @app.get("/v1/me/feedback")
+    def my_feedback(client=Depends(require("me"))):
+        with db.closing(conn()) as c:
+            rows = c.execute("SELECT f.* FROM feedback f JOIN clients cl ON cl.id = f.client_id WHERE cl.person_id = ?"
+                             " ORDER BY f.received_at DESC LIMIT 100", (client["person_id"],)).fetchall()
+        return {"items": [{"id": r["id"], "receivedAt": r["received_at"], "category": r["category"], "text": r["text"],
+                           "status": r["status"], "statusNote": r["status_note"], "statusUpdatedAt": r["status_updated_at"]} for r in rows]}
 
     @app.post("/v1/photos", status_code=201)
     async def upload_photo(request: Request, response: Response, client=Depends(require("photos:upload")),
                            idempotency_key: str | None = Header(default=None, max_length=100)):
+        async with upload_turn(client["id"]):
+            return await store_upload(request, response, client, idempotency_key)
+
+    async def store_upload(request: Request, response: Response, client, idempotency_key: str | None):
+        """Runs in the client's upload turn, so the checks below see every earlier upload from it."""
         cid = client["id"]
         with db.closing(conn()) as c:
             if idempotency_key:
@@ -339,6 +622,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if row:
                     response.status_code = 200
                     return dict(row)
+            # Read again: the row from auth predates any uploads this request waited behind, or a revoke while it waited
+            fresh = c.execute("SELECT uploads_left, revoked_at FROM clients WHERE id = ?", (cid,)).fetchone()
+            if fresh is None or fresh["revoked_at"] is not None:
+                raise HTTPException(401, "unauthorized")
             today = c.execute("SELECT count(*) FROM photos WHERE client_id = ? AND received_at > ?",
                               (cid, auth.iso(auth.now() - timedelta(days=1)))).fetchone()[0]
             web_today = 0
@@ -348,14 +635,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                       " AND cl.issued_by = ? AND p.received_at > ?",
                                       (client["issued_by"], auth.iso(auth.now() - timedelta(days=1)))).fetchone()[0]
         if (today >= settings.photos_per_day or web_today >= settings.web_photos_per_day
-                or (client["uploads_left"] is not None and client["uploads_left"] <= 0)):
+                or (fresh["uploads_left"] is not None and fresh["uploads_left"] <= 0)):
             raise HTTPException(429, "daily_limit")
         floor = settings.min_free_bytes * (2 if client["kind"] == "web" else 1)
         if shutil.disk_usage(data).free < floor:
             raise HTTPException(507, "low_disk")
-        if cid in uploading:
-            raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "2"})
-        uploading.add(cid)
         tmp = dirs["tmp"] / secrets.token_hex(8)
         try:
             sha1, size, head = hashlib.sha1(), 0, b""
@@ -394,7 +678,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                   " idempotency_key, original_path, display_path, immich_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
                                   (photo_id, seq, sha1.hexdigest(), cid, client["person_id"], source, mime, size, auth.iso(auth.now()), taken,
                                    idempotency_key, str(original), str(display)))
-                        if client["uploads_left"] is not None:
+                        if fresh["uploads_left"] is not None:
                             c.execute("UPDATE clients SET uploads_left = uploads_left - 1 WHERE id = ?", (cid,))
                     inbox_cond.notify_all()
             except BaseException:
@@ -404,7 +688,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise
             return {"id": photo_id, "seq": seq, "sha1": sha1.hexdigest()}
         finally:
-            uploading.discard(cid)
             tmp.unlink(missing_ok=True)
 
     @app.get("/v1/photos/{photo_id}")
@@ -491,7 +774,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             sending_feedback.discard(client["id"])
 
+    # ---- Admin (an admin person's phone or browser) ---------------------------------
+
+    @app.get("/v1/admin/clients")
+    def admin_clients(client=Depends(require_admin)):
+        with db.closing(conn()) as c:
+            # Visitor sessions that have ended can't do anything any more, so they're only noise here
+            rows = c.execute("SELECT cl.id, cl.kind, cl.name, cl.platform, cl.last_seen_at, cl.created_at, cl.revoked_at,"
+                             " pe.id AS pid, pe.name AS pname, pe.colour AS pcolour FROM clients cl LEFT JOIN people pe ON pe.id = cl.person_id"
+                             " WHERE NOT (cl.kind = 'web' AND (cl.revoked_at IS NOT NULL OR cl.expires_at < ?))"
+                             " ORDER BY cl.created_at DESC LIMIT 500", (auth.iso(auth.now()),)).fetchall()
+        return {"items": [{"id": r["id"], "kind": r["kind"], "name": r["name"], "platform": r["platform"],
+                           "person": {"id": r["pid"], "name": r["pname"], "colour": r["pcolour"]} if r["pid"] else None,
+                           "lastSeenAt": r["last_seen_at"], "createdAt": r["created_at"], "revoked": r["revoked_at"] is not None}
+                          for r in rows]}
+
+    @app.post("/v1/admin/clients/{target}/revoke", status_code=204)
+    def admin_revoke(target: str, client=Depends(require_admin)):
+        with db.closing(conn()) as c, db.transaction(c):
+            if c.execute("SELECT 1 FROM clients WHERE id = ?", (target,)).fetchone() is None:
+                raise HTTPException(404, "not_found")
+            auth.revoke_client(c, target, client["id"], "admin_revoke")
+        return Response(status_code=204)
+
+    def frame_settings(c) -> dict:
+        row = c.execute("SELECT value FROM settings WHERE key = 'frame'").fetchone()
+        return json.loads(row[0]) if row else {}
+
+    @app.get("/v1/admin/frame-settings")
+    def admin_frame_settings(client=Depends(require_admin)):
+        with db.closing(conn()) as c:
+            return frame_settings(c)
+
+    @app.put("/v1/admin/frame-settings")
+    def admin_put_frame_settings(body: web.FrameSettings, client=Depends(require_admin)):
+        value = body.model_dump(exclude_none=True)
+        with db.closing(conn()) as c, db.transaction(c):
+            c.execute("INSERT INTO settings (key, value, updated_at) VALUES ('frame', ?, ?)"
+                      " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                      (json.dumps(value), auth.iso(auth.now())))
+            auth.audit(c, client["id"], "frame_settings")
+        return value
+
     # ---- Frame ----------------------------------------------------------------------
+
+    @app.get("/v1/frame/settings")
+    def frame_settings_for_frame(client=Depends(require("settings:read"))):
+        with db.closing(conn()) as c:
+            return JSONResponse(frame_settings(c), headers={"Cache-Control": "no-store"})
 
     def inbox_items(c, after: int):
         rows = c.execute("SELECT p.seq, p.sha1, p.source, p.received_at, pe.name, pe.colour FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
@@ -617,6 +947,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def agent_ack(fid: str, client=Depends(require("feedback:ack"))):
         with db.closing(conn()) as c:
             c.execute("UPDATE feedback SET acked_at = ? WHERE id = ? AND acked_at IS NULL", (auth.iso(auth.now()), fid))
+        return Response(status_code=204)
+
+    @app.post("/v1/agent/feedback/{fid}/status", status_code=204)
+    def agent_status(fid: str, body: FeedbackStatus, client=Depends(require("feedback:status"))):
+        # Shown to the person who sent the feedback, so keep it to one plain line
+        note = " ".join("".join(ch if ch.isprintable() else " " for ch in body.note or "").split()) or None
+        with db.closing(conn()) as c, db.transaction(c):
+            n = c.execute("UPDATE feedback SET status = ?, status_note = ?, status_updated_at = ? WHERE id = ?",
+                          (body.status, note, auth.iso(auth.now()), fid)).rowcount
+            if n == 0:
+                raise HTTPException(404, "not_found")
+            auth.audit(c, client["id"], "feedback_status", fid)
         return Response(status_code=204)
 
     return app

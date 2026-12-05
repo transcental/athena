@@ -7,11 +7,13 @@ from datetime import UTC, datetime, timedelta
 
 SCOPES = {
     "phone": ["photos:upload", "calendar:write", "feedback:write", "me"],
+    "browser": ["photos:upload", "feedback:write", "me", "dashboard"],
     "web": ["photos:upload"],
-    "frame": ["inbox:read", "inbox:hide", "agenda:read", "pairing:create"],
+    "frame": ["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read"],
     "receiver": ["photos:upload"],
-    "agent": ["feedback:read", "feedback:ack"],
+    "agent": ["feedback:read", "feedback:ack", "feedback:status"],
 }
+SESSION_DAYS = 30
 
 # Unambiguous characters for codes typed by hand (no 0/O, 1/I/L)
 CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -96,6 +98,41 @@ def lookup(conn, token: str):
     if row["expires_at"] and datetime.fromisoformat(row["expires_at"]) < now():
         return None
     return row
+
+
+def create_session(conn, client_id: str) -> str:
+    """A browser session for the cookie. Prefixed like other tokens so the log filter catches it."""
+    token = new_token("session")
+    conn.execute("INSERT INTO sessions (token_sha256, client_id, created_at, expires_at) VALUES (?,?,?,?)",
+                 (sha256(token), client_id, iso(now()), iso(now() + timedelta(days=SESSION_DAYS))))
+    return token
+
+
+def lookup_session(conn, token: str):
+    """The active client behind a session cookie, or None. A revoked client's sessions die with it."""
+    if not token.startswith("ath_session_") or len(token) > 100:
+        return None
+    return conn.execute("SELECT c.* FROM sessions s JOIN clients c ON c.id = s.client_id WHERE s.token_sha256 = ?"
+                        " AND s.revoked_at IS NULL AND s.expires_at > ? AND c.revoked_at IS NULL",
+                        (sha256(token), iso(now()))).fetchone()
+
+
+def end_session(conn, token: str) -> None:
+    conn.execute("UPDATE sessions SET revoked_at = ? WHERE token_sha256 = ? AND revoked_at IS NULL", (iso(now()), sha256(token)))
+
+
+def revoke_client(conn, client_id: str, actor: str | None, action: str) -> bool:
+    """Revokes a client and everything that hangs off it. Returns False if there was no active client with that id."""
+    stamp = iso(now())
+    n = conn.execute("UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (stamp, client_id)).rowcount
+    conn.execute("DELETE FROM calendars WHERE client_id = ?", (client_id,))
+    conn.execute("UPDATE sessions SET revoked_at = ? WHERE client_id = ? AND revoked_at IS NULL", (stamp, client_id))
+    # Otherwise the passkey would log the revoked browser straight back in
+    conn.execute("DELETE FROM passkeys WHERE client_id = ?", (client_id,))
+    # A revoked frame's live pairing codes stop working too
+    conn.execute("UPDATE pairing_codes SET expires_at = ? WHERE frame_client_id = ? AND used_at IS NULL", (stamp, client_id))
+    audit(conn, actor, action, client_id)
+    return n == 1
 
 
 def has_scope(client, scope: str) -> bool:
