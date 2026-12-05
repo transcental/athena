@@ -139,14 +139,14 @@
       <h2>Home Assistant</h2>
       <div class="row">
         <label>Room temperature
-          <input name="roomTemperature" type="text" pattern="(sensor|weather|calendar)\.[a-z0-9_]+" placeholder="sensor.living_room_temperature" autocapitalize="off" spellcheck="false">
+          <input name="roomTemperature" type="text" pattern="sensor\.[a-z0-9_]+" placeholder="sensor.living_room_temperature" autocapitalize="off" spellcheck="false">
         </label>
         <label>Room humidity
-          <input name="roomHumidity" type="text" pattern="(sensor|weather|calendar)\.[a-z0-9_]+" placeholder="sensor.living_room_humidity" autocapitalize="off" spellcheck="false">
+          <input name="roomHumidity" type="text" pattern="sensor\.[a-z0-9_]+" placeholder="sensor.living_room_humidity" autocapitalize="off" spellcheck="false">
         </label>
       </div>
       <label>Weather
-        <input name="weather" type="text" pattern="(sensor|weather|calendar)\.[a-z0-9_]+" placeholder="weather.home" autocapitalize="off" spellcheck="false">
+        <input name="weather" type="text" pattern="weather\.[a-z0-9_]+" placeholder="weather.home" autocapitalize="off" spellcheck="false">
       </label>
       <label>Calendars (one per line, up to 10)
         <textarea name="calendars" rows="4" placeholder="calendar.family" autocapitalize="off" spellcheck="false"></textarea>

@@ -38,7 +38,15 @@ async function upload(files) {
 
 // The frame's QR link lands here with the code in the fragment. A code is single use, so the visitor chooses first:
 // a one-day upload session here, or joining the household on the dashboard. #send=CODE (from the dashboard) skips the choice.
-const fragment = decodeURIComponent(location.hash.slice(1));
+// The URL fragment, decoded. A malformed escape (say #%E0) reads as no code rather than stopping the page.
+function readFragment() {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+const fragment = readFragment();
 const sendNow = fragment.startsWith("send=");
 $("code").value = fragment.replace(/^send=/, "");
 // Keep the code out of history and anything the URL gets shared to

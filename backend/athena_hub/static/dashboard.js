@@ -377,7 +377,7 @@ function frameProblems(f) {
   for (const k of TEXTS) if (f[k].value.trim() && !f[k].checkValidity()) problems.push(`${f[k].labels[0].firstChild.textContent.trim()}: check the format`);
   const cals = f.calendars.value.split(/[\s,]+/).filter(Boolean);
   if (cals.length > 10) problems.push("At most 10 calendars");
-  if (cals.some((c) => !/^(sensor|weather|calendar)\.[a-z0-9_]+$/.test(c))) problems.push("Calendars look like calendar.family");
+  if (cals.some((c) => !/^calendar\.[a-z0-9_]+$/.test(c))) problems.push("Calendars look like calendar.family");
   return problems;
 }
 
@@ -410,7 +410,9 @@ async function saveFrame(event) {
 
 function showAccount() {
   $("account-name").textContent = state.me.person ? state.me.person.name : "You";
-  $("account-device").textContent = `This browser: ${state.me.deviceName}` + (state.me.isAdmin ? " · admin" : "");
+  // The person id is what ATHENA_ADMIN_PERSONS takes
+  const person = state.me.person ? ` · person ${state.me.person.id}` : "";
+  $("account-device").textContent = `This browser: ${state.me.deviceName}${person}` + (state.me.isAdmin ? " · admin" : "");
 }
 
 async function logout() {
@@ -440,9 +442,18 @@ async function boot() {
   else signedOut();
 }
 
+// The URL fragment, decoded. A malformed escape (say #%E0) reads as no code rather than stopping the page.
+function readFragment() {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+
 function arrivedWithCode() {
   // From the frame's QR link via /p: /dashboard#CODE. Read once, then dropped from the URL and history.
-  const code = decodeURIComponent(location.hash.slice(1)).replace(/^pair=/, "");
+  const code = readFragment().replace(/^pair=/, "");
   if (location.hash) history.replaceState(null, "", location.pathname);
   if (!code) return;
   $("pair-code").value = code;

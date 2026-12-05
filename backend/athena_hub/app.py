@@ -49,6 +49,8 @@ class Redact(logging.Filter):
         return True
 
 
+# Uploads from one client queue for their turn; past this many waiting, more are turned away at once
+MAX_WAITING_UPLOADS = 8
 # Request body caps, enforced before routing (so before auth and before anything is parsed)
 BODY_CAPS = {"/v1/photos": 41 * 1024 * 1024, "/v1/feedback": 6 * 1024 * 1024, "/v1/me/calendar-snapshot": 512 * 1024}
 DEFAULT_BODY_CAP = 64 * 1024
@@ -106,6 +108,37 @@ def ip_key(request: Request) -> str:
     except ValueError:
         pass
     return host
+
+
+class WindowLimit:
+    """At most `limit` hits per key in any `window` seconds. Keys that have gone quiet are swept out once there are
+    `max_keys` of them, so memory stays bounded however many addresses turn up."""
+
+    def __init__(self, limit: int, window: float, max_keys: int = 10_000):
+        self.limit, self.window, self.max_keys = limit, window, max_keys
+        self.hits: dict[str, deque] = {}
+
+    def hit(self, key: str) -> bool:
+        """Counts a hit, or returns False (and counts nothing) if the key is over its limit."""
+        now = time.monotonic()
+        q = self.hits.get(key)
+        if q is None:
+            if len(self.hits) >= self.max_keys:
+                self._sweep(now)
+            q = self.hits[key] = deque()
+        while q and q[0] <= now - self.window:
+            q.popleft()
+        if len(q) >= self.limit:
+            return False
+        q.append(now)
+        return True
+
+    def _sweep(self, now: float) -> None:
+        for key in [k for k, q in self.hits.items() if not q or q[-1] <= now - self.window]:
+            del self.hits[key]
+        if len(self.hits) >= self.max_keys:
+            # Every key is live: a flood from more addresses than we track. Forget them rather than grow.
+            self.hits.clear()
 
 
 def clean_name(value: str, limit: int) -> str:
@@ -166,6 +199,16 @@ class Snapshot(BaseModel):
     events: list[SnapshotEvent] = Field(max_length=500)
 
 
+def check_admins(c, admin_persons: frozenset[int]) -> None:
+    """Person ids are handed out in order, so an admin id nobody has yet would make the next person to pair an admin.
+    Refuse to start instead."""
+    known = {r[0] for r in c.execute("SELECT id FROM people")}
+    if missing := sorted(admin_persons - known):
+        raise RuntimeError(f"ATHENA_ADMIN_PERSONS has person ids nobody has yet: {missing}. The next person to pair would get"
+                           " that id and be an admin. Leave it empty until you have paired, then read your person id from"
+                           " `python -m athena_hub.admin clients` or the dashboard's You tab.")
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or from_env()
     data = Path(settings.data_dir)
@@ -174,12 +217,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     inbox_cond = asyncio.Condition()
     long_polls: dict[str, asyncio.Event] = {}
-    uploading: set[str] = set()
+    # Per-client upload turns: {client id: [lock, requests holding or waiting for it]}. An entry goes when its last
+    # request does, so only clients with an upload in flight take any memory.
+    upload_turns: dict[str, list] = {}
     # One full-size decode at a time keeps peak memory to a single photo
     decode_slots = asyncio.Semaphore(1)
     failures_by_ip: dict[str, deque] = defaultdict(deque)
     all_failures: deque = deque()
     sending_feedback: set[str] = set()
+    # Passkey login options need no auth, and each one is a challenge we hold for five minutes
+    login_options_by_ip = WindowLimit(20, 300)
     stop = asyncio.Event()
 
     @asynccontextmanager
@@ -192,6 +239,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for h in logging.getLogger().handlers + logging.getLogger("uvicorn.error").handlers:
             h.addFilter(Redact())
         db.migrate(db_path)
+        with db.closing(conn()) as c:
+            check_admins(c, settings.admin_persons)
         with db.closing(conn()) as c, db.transaction(c):
             auth.bootstrap(c, settings.bootstrap_clients)
         task = asyncio.create_task(immich.worker(settings, db_path, stop))
@@ -266,6 +315,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def person_of(c, person_id):
         row = c.execute("SELECT id, name, colour FROM people WHERE id = ?", (person_id,)).fetchone()
         return dict(row) if row else None
+
+    @asynccontextmanager
+    async def upload_turn(cid: str):
+        """One upload per client at a time. iOS background sessions can send several at once over HTTP/2, so a request
+        that finds another in flight waits its turn (unread body and all) instead of failing."""
+        entry = upload_turns.setdefault(cid, [asyncio.Lock(), 0])
+        if entry[1] >= MAX_WAITING_UPLOADS:
+            raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "10"})
+        entry[1] += 1
+        try:
+            try:
+                await asyncio.wait_for(entry[0].acquire(), settings.upload_wait_seconds)
+            except TimeoutError:
+                raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "10"})
+            try:
+                yield
+            finally:
+                entry[0].release()
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del upload_turns[cid]
+
+    app.state.upload_turns = upload_turns
 
     def prune(q: deque, window: float) -> None:
         cutoff = time.monotonic() - window
@@ -425,7 +498,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=201)
 
     @app.post("/v1/web/passkey/login/options", dependencies=[Depends(csrf)])
-    def passkey_login_options():
+    def passkey_login_options(request: Request):
+        if not login_options_by_ip.hit(ip_key(request)):
+            raise HTTPException(429, "rate_limited", headers={"Retry-After": "60"})
         with db.closing(conn()) as c, db.transaction(c):
             challenge = web.store_challenge(c, "login")
         return Response(web.login_options(settings, challenge), media_type="application/json", headers={"Cache-Control": "no-store"})
@@ -535,6 +610,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/v1/photos", status_code=201)
     async def upload_photo(request: Request, response: Response, client=Depends(require("photos:upload")),
                            idempotency_key: str | None = Header(default=None, max_length=100)):
+        async with upload_turn(client["id"]):
+            return await store_upload(request, response, client, idempotency_key)
+
+    async def store_upload(request: Request, response: Response, client, idempotency_key: str | None):
+        """Runs in the client's upload turn, so the checks below see every earlier upload from it."""
         cid = client["id"]
         with db.closing(conn()) as c:
             if idempotency_key:
@@ -542,6 +622,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if row:
                     response.status_code = 200
                     return dict(row)
+            # Read again: the row from auth predates any uploads this request waited behind, or a revoke while it waited
+            fresh = c.execute("SELECT uploads_left, revoked_at FROM clients WHERE id = ?", (cid,)).fetchone()
+            if fresh is None or fresh["revoked_at"] is not None:
+                raise HTTPException(401, "unauthorized")
             today = c.execute("SELECT count(*) FROM photos WHERE client_id = ? AND received_at > ?",
                               (cid, auth.iso(auth.now() - timedelta(days=1)))).fetchone()[0]
             web_today = 0
@@ -551,14 +635,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                       " AND cl.issued_by = ? AND p.received_at > ?",
                                       (client["issued_by"], auth.iso(auth.now() - timedelta(days=1)))).fetchone()[0]
         if (today >= settings.photos_per_day or web_today >= settings.web_photos_per_day
-                or (client["uploads_left"] is not None and client["uploads_left"] <= 0)):
+                or (fresh["uploads_left"] is not None and fresh["uploads_left"] <= 0)):
             raise HTTPException(429, "daily_limit")
         floor = settings.min_free_bytes * (2 if client["kind"] == "web" else 1)
         if shutil.disk_usage(data).free < floor:
             raise HTTPException(507, "low_disk")
-        if cid in uploading:
-            raise HTTPException(429, "one_at_a_time", headers={"Retry-After": "2"})
-        uploading.add(cid)
         tmp = dirs["tmp"] / secrets.token_hex(8)
         try:
             sha1, size, head = hashlib.sha1(), 0, b""
@@ -597,7 +678,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                   " idempotency_key, original_path, display_path, immich_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
                                   (photo_id, seq, sha1.hexdigest(), cid, client["person_id"], source, mime, size, auth.iso(auth.now()), taken,
                                    idempotency_key, str(original), str(display)))
-                        if client["uploads_left"] is not None:
+                        if fresh["uploads_left"] is not None:
                             c.execute("UPDATE clients SET uploads_left = uploads_left - 1 WHERE id = ?", (cid,))
                     inbox_cond.notify_all()
             except BaseException:
@@ -607,7 +688,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise
             return {"id": photo_id, "seq": seq, "sha1": sha1.hexdigest()}
         finally:
-            uploading.discard(cid)
             tmp.unlink(missing_ok=True)
 
     @app.get("/v1/photos/{photo_id}")

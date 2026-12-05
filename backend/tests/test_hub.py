@@ -9,7 +9,12 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
-from athena_hub import db, immich
+from dataclasses import replace
+
+from fastapi.testclient import TestClient
+
+from athena_hub import db, images, immich
+from athena_hub.app import create_app
 from conftest import bearer, jpeg_bytes, make_token, pair_phone
 
 
@@ -92,6 +97,79 @@ def test_idempotent_retry_returns_same_photo(client, frame_token):
     a = client.post("/v1/photos", content=data, headers=bearer(phone) | {"Idempotency-Key": "same"})
     b = client.post("/v1/photos", content=data, headers=bearer(phone) | {"Idempotency-Key": "same"})
     assert a.status_code == 201 and b.status_code == 200 and a.json() == b.json()
+
+
+def slow_decodes(monkeypatch, seconds: float) -> None:
+    """Holds each upload in its turn long enough for a second one from the same client to arrive."""
+    real = images.display_copy
+
+    def slow(path):
+        time.sleep(seconds)
+        return real(path)
+    monkeypatch.setattr(images, "display_copy", slow)
+
+
+def post_together(client, token_headers: list[dict], body: bytes) -> list:
+    """Sends the uploads at the same moment from separate threads, like an HTTP/2 background session does."""
+    barrier = threading.Barrier(len(token_headers))
+    results = [None] * len(token_headers)
+
+    def send(i, headers):
+        barrier.wait()
+        results[i] = client.post("/v1/photos", content=body, headers=headers)
+
+    threads = [threading.Thread(target=send, args=(i, h)) for i, h in enumerate(token_headers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    return results
+
+
+def test_concurrent_uploads_from_one_client_wait_their_turn(client, frame_token, monkeypatch):
+    phone = pair_phone(client, frame_token)
+    slow_decodes(monkeypatch, 0.5)
+    a, b = post_together(client, [bearer(phone) | {"Idempotency-Key": "one"}, bearer(phone) | {"Idempotency-Key": "two"}],
+                         jpeg_bytes((800, 600)))
+    assert a.status_code == 201 and b.status_code == 201, (a.text, b.text)
+    assert a.json()["id"] != b.json()["id"]
+    assert len(client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()["items"]) == 2
+    # Turns are dropped once nobody holds or waits for them
+    assert client.app.state.upload_turns == {}
+
+
+def test_concurrent_retries_with_one_idempotency_key_store_one_photo(client, frame_token, monkeypatch):
+    phone = pair_phone(client, frame_token)
+    slow_decodes(monkeypatch, 0.5)
+    headers = bearer(phone) | {"Idempotency-Key": "same"}
+    a, b = post_together(client, [headers, headers], jpeg_bytes((800, 600)))
+    assert sorted([a.status_code, b.status_code]) == [200, 201] and a.json() == b.json()
+
+
+def test_visitor_upload_budget_holds_under_concurrency(settings, monkeypatch):
+    with TestClient(create_app(replace(settings, web_uploads=1))) as client:
+        frame = make_token(settings, "frame", "frame")
+        code = client.post("/v1/frame/pairing-codes", headers=bearer(frame)).json()["code"]
+        web = client.post("/v1/web/session", json={"code": code}).json()["token"]
+        slow_decodes(monkeypatch, 0.5)
+        results = post_together(client, [bearer(web), bearer(web)], jpeg_bytes((800, 600)))
+        assert sorted(r.status_code for r in results) == [201, 429]
+        assert next(r for r in results if r.status_code == 429).json()["detail"] == "daily_limit"
+
+
+def test_upload_turn_wait_is_bounded(settings, monkeypatch):
+    with TestClient(create_app(replace(settings, upload_wait_seconds=0.2))) as client:
+        frame = make_token(settings, "frame", "frame")
+        phone = pair_phone(client, frame)
+        slow_decodes(monkeypatch, 1.0)
+        results = post_together(client, [bearer(phone), bearer(phone)], jpeg_bytes((800, 600)))
+        assert sorted(r.status_code for r in results) == [201, 429]
+        late = next(r for r in results if r.status_code == 429)
+        assert late.json()["detail"] == "one_at_a_time" and late.headers["retry-after"]
+        assert client.app.state.upload_turns == {}
+        # Other clients never wait on this one's turn
+        other = pair_phone(client, frame, person="Jo")
+        assert client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(other)).status_code == 201
 
 
 def test_exif_rotation_applied(client, frame_token):

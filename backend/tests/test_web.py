@@ -7,6 +7,10 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
+import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -17,8 +21,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from athena_hub import auth, db
-from athena_hub.app import create_app
+from athena_hub import admin, auth, db, web
+from athena_hub.app import STATIC, WindowLimit, create_app
 from athena_hub.config import Settings, parse_ids
 from conftest import bearer, jpeg_bytes, make_token, pair_phone
 
@@ -68,12 +72,22 @@ class SoftAuthenticator:
 
 @pytest.fixture
 def web_settings(tmp_path: Path) -> Settings:
-    # Person 1 (the first one paired) is the admin
+    # Person 1 (Amber, see admin_session) is the admin
     return Settings(data_dir=tmp_path, public_url=LOCAL, min_free_bytes=0, inbox_hold_seconds=1.0, admin_persons=frozenset({1}))
 
 
 @pytest.fixture
-def hub(web_settings):
+def admin_session(web_settings) -> str:
+    """Amber's browser session. She pairs on a hub with no admins, and only then is the hub started naming her: the real
+    order, since the hub refuses to start with an admin id nobody has."""
+    with TestClient(create_app(replace(web_settings, admin_persons=frozenset()))) as c:
+        setup_frame = make_token(web_settings, "frame", "setup frame")
+        assert pair_browser(c, setup_frame, person="Amber", device="Amber's laptop").json()["person"]["id"] == 1
+        return session_of(c)
+
+
+@pytest.fixture
+def hub(web_settings, admin_session):
     with TestClient(create_app(web_settings)) as c:
         yield c
 
@@ -122,23 +136,24 @@ def login(c, authenticator: SoftAuthenticator, **kw):
 def test_web_pair_sets_session_cookie(hub, frame):
     r = pair_browser(hub, frame)
     body = r.json()
-    assert body["person"]["name"] == "Amber" and body["isAdmin"] is True and "token" not in body
+    # Pairing makes a new person, and a new person is never an admin
+    assert body["person"]["name"] == "Amber" and body["person"]["id"] == 2 and body["isAdmin"] is False and "token" not in body
     cookie = r.headers["set-cookie"]
     assert cookie.startswith("athena_session=ath_session_")
     lowered = cookie.lower()
     assert "httponly" in lowered and "samesite=strict" in lowered and "path=/" in lowered and "max-age=2592000" in lowered
     assert "secure" not in lowered  # plain http only because the public URL is http://localhost
     me = hub.get("/v1/me").json()
-    assert me["clientId"] == body["clientId"] and me["deviceName"] == "Laptop" and me["isAdmin"] is True
+    assert me["clientId"] == body["clientId"] and me["deviceName"] == "Laptop" and me["isAdmin"] is False
 
 
 def test_session_token_is_stored_hashed(hub, frame, web_settings):
-    pair_browser(hub, frame)
+    client_id = pair_browser(hub, frame).json()["clientId"]
     token = session_of(hub)
     with db.closing(db.connect(db_path(web_settings))) as c:
-        rows = c.execute("SELECT token_sha256, expires_at FROM sessions").fetchall()
-        kinds = [r[0] for r in c.execute("SELECT kind FROM clients WHERE kind = 'browser'")]
-    assert [r["token_sha256"] for r in rows] == [auth.sha256(token)] and kinds == ["browser"]
+        rows = c.execute("SELECT token_sha256, expires_at FROM sessions WHERE client_id = ?", (client_id,)).fetchall()
+        kind = c.execute("SELECT kind FROM clients WHERE id = ?", (client_id,)).fetchone()[0]
+    assert [r["token_sha256"] for r in rows] == [auth.sha256(token)] and kind == "browser"
     days = (datetime.fromisoformat(rows[0]["expires_at"]) - datetime.now(UTC)).days
     assert 29 <= days <= 30
 
@@ -239,8 +254,9 @@ def test_unpair_from_browser_clears_everything(hub, frame):
 
 # ---- Passkeys ------------------------------------------------------------------------
 
-def test_passkey_register_then_login(hub, frame, web_settings):
-    client_id = pair_browser(hub, frame).json()["clientId"]
+def test_passkey_register_then_login(hub, admin_session, web_settings):
+    use_session(hub, admin_session)
+    client_id = hub.get("/v1/me").json()["clientId"]
     options = hub.post("/v1/web/passkey/register/options", headers=X).json()
     assert options["rp"]["id"] == "localhost"
     assert options["authenticatorSelection"]["residentKey"] == "required"
@@ -335,11 +351,110 @@ def test_registering_the_same_passkey_twice_conflicts(hub, frame):
     assert hub.post("/v1/web/passkey/register/verify", json={"credential": a.create(options)}, headers=X).status_code == 409
 
 
+def test_passkey_login_refuses_a_user_handle_that_isnt_the_persons(hub, frame):
+    pair_browser(hub, frame, person="Jo")
+    a = SoftAuthenticator()
+    assert register_passkey(hub, a).status_code == 201
+    use_session(hub, None)
+    pair_browser(hub, frame, person="Sam")
+    b = SoftAuthenticator()
+    assert register_passkey(hub, b).status_code == 201
+    use_session(hub, None)
+    own = a.user_handle
+    # Jo's passkey, claiming to be Sam's account, or nobody's
+    for handle in (b.user_handle, b64(os.urandom(32))):
+        a.user_handle = handle
+        assert login(hub, a).status_code == 400
+        assert hub.get("/v1/me").status_code == 401
+    a.user_handle = own
+    assert login(hub, a).json()["person"]["name"] == "Jo"
+
+
+def test_passkey_login_refuses_a_sign_count_that_didnt_go_up(hub, frame, web_settings):
+    pair_browser(hub, frame)
+    a = SoftAuthenticator()
+    register_passkey(hub, a)
+    use_session(hub, None)
+    assert login(hub, a).status_code == 200
+    assert login(hub, a).status_code == 200  # stored count is now 2
+    # A cloned authenticator: its counter is behind (1) or level with (2) the stored one
+    for behind in (0, 1):
+        use_session(hub, None)
+        a.count = behind
+        assert login(hub, a).status_code == 400
+        assert hub.get("/v1/me").status_code == 401
+    with db.closing(db.connect(db_path(web_settings))) as c:
+        assert c.execute("SELECT sign_count FROM passkeys").fetchone()[0] == 2
+    a.count = 2
+    assert login(hub, a).status_code == 200
+
+
+def other_address(hub, host: str) -> TestClient:
+    """Requests to the same running hub from another client address."""
+    return TestClient(hub.app, base_url=str(hub.base_url), client=(host, 40000))
+
+
+def test_login_options_are_rate_limited_per_address(hub, frame):
+    pair_browser(hub, frame)
+    for _ in range(20):
+        assert hub.post("/v1/web/passkey/login/options", headers=X).status_code == 200
+    r = hub.post("/v1/web/passkey/login/options", headers=X)
+    assert r.status_code == 429 and r.json()["detail"] == "rate_limited" and r.headers["retry-after"]
+    # Only that address: others can still log in, and the limited one can still register a passkey
+    assert other_address(hub, "203.0.113.7").post("/v1/web/passkey/login/options", headers=X).status_code == 200
+    assert register_passkey(hub, SoftAuthenticator()).status_code == 201
+    # An IPv6 /64 counts as one address
+    first = other_address(hub, "2001:db8:1:2::1")
+    for _ in range(20):
+        assert first.post("/v1/web/passkey/login/options", headers=X).status_code == 200
+    assert other_address(hub, "2001:db8:1:2::ffff").post("/v1/web/passkey/login/options", headers=X).status_code == 429
+    assert other_address(hub, "2001:db8:1:3::1").post("/v1/web/passkey/login/options", headers=X).status_code == 200
+
+
+def fill_challenges(settings, purpose: str, n: int, client_id: str | None = None) -> None:
+    expires = auth.iso(auth.now() + timedelta(minutes=5))
+    with db.closing(db.connect(db_path(settings))) as c, db.transaction(c):
+        c.executemany("INSERT INTO webauthn_challenges (challenge_sha256, purpose, client_id, expires_at) VALUES (?,?,?,?)",
+                      [(os.urandom(16).hex(), purpose, client_id, expires) for _ in range(n)])
+
+
+def test_full_login_challenge_store_never_blocks_registration(hub, frame, web_settings):
+    pair_browser(hub, frame)
+    # Lots of live registration challenges don't count against login
+    fill_challenges(web_settings, "register", web.MAX_LIVE_LOGIN_CHALLENGES, "c_someone")
+    assert hub.post("/v1/web/passkey/login/options", headers=X).status_code == 200
+    # A full login store (many addresses at once) is the backstop, and still leaves registration working
+    fill_challenges(web_settings, "login", web.MAX_LIVE_LOGIN_CHALLENGES)
+    assert other_address(hub, "203.0.113.8").post("/v1/web/passkey/login/options", headers=X).status_code == 429
+    assert register_passkey(hub, SoftAuthenticator()).status_code == 201
+
+
+def test_registration_challenges_are_capped_per_browser(hub, frame, web_settings):
+    client_id = pair_browser(hub, frame).json()["clientId"]
+    options = [hub.post("/v1/web/passkey/register/options", headers=X).json() for _ in range(web.REGISTER_CHALLENGES_PER_CLIENT + 2)]
+    with db.closing(db.connect(db_path(web_settings))) as c:
+        live = c.execute("SELECT count(*) FROM webauthn_challenges WHERE purpose = 'register' AND client_id = ?", (client_id,)).fetchone()[0]
+    assert live == web.REGISTER_CHALLENGES_PER_CLIENT
+    # The oldest were dropped; the newest still work
+    assert register_passkey_with(hub, options[0]).status_code == 400
+    assert register_passkey_with(hub, options[-1]).status_code == 201
+
+
+def test_window_limit_counts_per_key_and_stays_bounded(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("athena_hub.app.time.monotonic", lambda: clock[0])
+    limit = WindowLimit(2, 60, max_keys=3)
+    assert limit.hit("a") and limit.hit("a") and not limit.hit("a") and limit.hit("b")
+    clock[0] += 61
+    assert limit.hit("a")
+    for i in range(100):
+        limit.hit(f"k{i}")
+        assert len(limit.hits) <= 3
+
+
 # ---- People and their things ---------------------------------------------------------
 
-def test_me_photos_thumbs_and_hide(hub, frame):
-    pair_browser(hub, frame, person="Amber")  # person 1: admin
-    admin_session = session_of(hub)
+def test_me_photos_thumbs_and_hide(hub, frame, admin_session):
     sam = pair_phone(hub, frame, person="Sam")
     pid = hub.post("/v1/photos", content=jpeg_bytes((1600, 1200)), headers=bearer(sam)).json()["id"]
 
@@ -412,8 +527,9 @@ def test_feedback_status_reaches_the_sender(hub, frame, web_settings):
 
 # ---- Admin ---------------------------------------------------------------------------
 
-def test_admin_endpoints_need_an_admin(hub, frame):
-    pair_browser(hub, frame, person="Amber")  # admin
+def test_admin_endpoints_need_an_admin(hub, frame, admin_session):
+    use_session(hub, admin_session)
+    assert hub.get("/v1/admin/clients").status_code == 200
     sam = pair_phone(hub, frame, person="Sam")
     for method, path in [("get", "/v1/admin/clients"), ("get", "/v1/admin/frame-settings"), ("post", "/v1/admin/clients/c_x/revoke")]:
         assert getattr(hub, method)(path, headers=bearer(sam)).status_code == 403
@@ -423,14 +539,17 @@ def test_admin_endpoints_need_an_admin(hub, frame):
     assert hub.get("/v1/admin/clients", headers=bearer(frame)).status_code == 401
 
 
-def test_admin_phone_counts_too(hub, frame):
-    amber_phone = pair_phone(hub, frame, person="Amber")  # person 1
+def test_admin_phone_counts_too(hub, frame, web_settings):
+    # Admin belongs to the person, so a phone of Amber's (person 1) is an admin too
+    with db.closing(db.connect(db_path(web_settings))) as c, db.transaction(c):
+        amber_phone = auth.create_client(c, "phone", "Amber's phone", 1, "ios")[1]
     assert hub.get("/v1/admin/clients", headers=bearer(amber_phone)).status_code == 200
     assert hub.get("/v1/me", headers=bearer(amber_phone)).json()["isAdmin"] is True
 
 
-def test_admin_lists_and_revokes_clients(hub, frame, web_settings):
-    me = pair_browser(hub, frame).json()
+def test_admin_lists_and_revokes_clients(hub, frame, web_settings, admin_session):
+    use_session(hub, admin_session)
+    me = hub.get("/v1/me").json()
     sam = pair_phone(hub, frame, person="Sam")
     hub.post("/v1/web/session", json={"code": new_code(hub, frame)})
     items = hub.get("/v1/admin/clients").json()["items"]
@@ -447,16 +566,13 @@ def test_admin_lists_and_revokes_clients(hub, frame, web_settings):
 
     # Revoking a frame kills its live code
     code = new_code(hub, frame)
-    frame_row = next(i for i in items if i["kind"] == "frame")
+    frame_row = next(i for i in items if i["kind"] == "frame" and i["name"] == "frame")
     assert hub.post(f"/v1/admin/clients/{frame_row['id']}/revoke", headers=X).status_code == 204
     assert hub.post("/v1/pair", json={"code": code, "deviceName": "x", "personName": "x"}).status_code == 400
     assert me["clientId"] in {i["id"] for i in items}
 
 
-def test_revoking_a_browser_voids_its_sessions_and_passkeys(hub, frame):
-    pair_browser(hub, frame, person="Amber")  # admin
-    admin_session = session_of(hub)
-    use_session(hub, None)
+def test_revoking_a_browser_voids_its_sessions_and_passkeys(hub, frame, admin_session):
     other = pair_browser(hub, frame, person="Sam", device="Sam's laptop").json()
     a = SoftAuthenticator()
     assert register_passkey(hub, a).status_code == 201
@@ -470,8 +586,8 @@ def test_revoking_a_browser_voids_its_sessions_and_passkeys(hub, frame):
     assert login(hub, a).status_code == 400
 
 
-def test_frame_settings_round_trip(hub, frame):
-    pair_browser(hub, frame)
+def test_frame_settings_round_trip(hub, frame, admin_session):
+    use_session(hub, admin_session)
     assert hub.get("/v1/admin/frame-settings").json() == {}
     assert hub.get("/v1/frame/settings", headers=bearer(frame)).json() == {}
     value = {"slideSeconds": 30, "dashboardSeconds": 60, "nightStart": "23:00", "nightEnd": "07:00", "zone": "Europe/London",
@@ -494,9 +610,12 @@ def test_frame_settings_round_trip(hub, frame):
     {"zoneLabel": ""}, {"zoneLabel": "x" * 13}, {"mixAimor": "yes"}, {"roomTemperature": "light.kitchen"},
     {"weather": "weather.Home"}, {"roomHumidity": "sensor.x; drop"}, {"calendars": [f"calendar.c{i}" for i in range(11)]},
     {"calendars": ["switch.x"]}, {"somethingElse": 1},
+    # Each field takes only its own domain
+    {"roomTemperature": "weather.home"}, {"roomHumidity": "calendar.family"}, {"weather": "sensor.outside_temp"},
+    {"calendars": ["sensor.x"]}, {"calendars": ["calendar.family", "weather.home"]},
 ])
-def test_frame_settings_validation(hub, frame, bad):
-    pair_browser(hub, frame)
+def test_frame_settings_validation(hub, frame, admin_session, bad):
+    use_session(hub, admin_session)
     r = hub.put("/v1/admin/frame-settings", json=bad, headers=X)
     assert r.status_code == 422 and r.json() == {"detail": "invalid_request"}
 
@@ -530,6 +649,29 @@ def test_existing_frame_and_agent_rows_get_new_scopes(tmp_path, monkeypatch):
         assert c.post("/v1/agent/feedback/fb_old/status", json={"status": "triaged"}, headers=bearer(agent_token)).status_code == 204
 
 
+def test_hub_refuses_admin_ids_nobody_has(tmp_path):
+    s = Settings(data_dir=tmp_path, min_free_bytes=0, admin_persons=frozenset({1}))
+    # Nobody has paired: person 1 would be whoever pairs next
+    with pytest.raises(RuntimeError, match="ATHENA_ADMIN_PERSONS"):
+        with TestClient(create_app(s)):
+            pass
+    with db.closing(db.connect(tmp_path / "hub.db")) as c, db.transaction(c):
+        auth.create_person(c, "Amber")
+    with pytest.raises(RuntimeError, match=r"\[2\]"):
+        with TestClient(create_app(replace(s, admin_persons=frozenset({1, 2})))):
+            pass
+    with TestClient(create_app(s)) as c:
+        assert c.get("/healthz").status_code == 200
+
+
+def test_admin_cli_shows_person_ids(hub, frame, web_settings, monkeypatch, capsys):
+    pair_phone(hub, frame, person="Sam")
+    monkeypatch.setenv("ATHENA_DATA_DIR", str(web_settings.data_dir))
+    assert admin.main(["clients"]) == 0
+    out = capsys.readouterr().out
+    assert "Amber (person 1)" in out and "Sam (person 2)" in out
+
+
 def test_admin_persons_parsing():
     assert parse_ids("") == frozenset()
     assert parse_ids("1, 3,") == frozenset({1, 3})
@@ -554,6 +696,37 @@ def test_dashboard_is_served_locked_down(hub):
     assert '<script src="/dashboard/app.js"></script>' in page.text and "http" not in page.text.split("<body")[1]
     assert hub.get("/dashboard/app.js").headers["content-type"].startswith("text/javascript")
     assert hub.get("/dashboard/app.css").headers["content-type"].startswith("text/css")
+
+
+def test_dashboard_entity_patterns_match_the_hub():
+    html = (STATIC / "dashboard.html").read_text()
+    for name, pattern in [("roomTemperature", web.SENSOR), ("roomHumidity", web.SENSOR), ("weather", web.WEATHER)]:
+        attr = re.search(rf'name="{name}"[^>]*\spattern="([^"]+)"', html).group(1)
+        assert f"^{attr}$" == pattern, name
+    assert f"/{web.CALENDAR}/.test" in (STATIC / "dashboard.js").read_text()
+
+
+def test_dashboard_shows_the_person_id():
+    assert "person ${state.me.person.id}" in (STATIC / "dashboard.js").read_text()
+
+
+def js_function(page: str, name: str) -> str:
+    return re.search(rf"^function {name}\(.*?^}}$", (STATIC / page).read_text(), re.S | re.M).group(0)
+
+
+@pytest.mark.parametrize("page", ["dashboard.js", "p.js"])
+def test_pages_decode_the_fragment_safely(page):
+    # The only decode is the guarded one
+    assert (STATIC / page).read_text().count("decodeURIComponent(") == 1 and "readFragment()" in (STATIC / page).read_text()
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+    script = js_function(page, "readFragment") + """
+const out = [];
+for (const hash of ["#%E0", "#ABCD2345", "#send%3DAB%20CD", ""]) { globalThis.location = { hash }; out.push(readFragment()); }
+console.log(JSON.stringify(out));"""
+    r = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == ["", "ABCD2345", "send=AB CD", ""]
 
 
 def test_cleanup_drops_dead_sessions(hub, frame, web_settings):

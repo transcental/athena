@@ -20,8 +20,10 @@ from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyC
 from .auth import iso, now
 
 CHALLENGE_TTL = timedelta(minutes=5)
-# Login options need no auth, so cap how many unexpired challenges anyone can make us hold
-MAX_LIVE_CHALLENGES = 500
+# Login options need no auth. Each address is rate limited in the app; this caps what everyone together can make us hold.
+MAX_LIVE_LOGIN_CHALLENGES = 500
+# Registration needs a session, so it is bounded per browser instead: a new request drops that browser's oldest
+REGISTER_CHALLENGES_PER_CLIENT = 5
 RP_NAME = "athena"
 
 
@@ -35,8 +37,13 @@ def challenge_hash(challenge: bytes) -> str:
 
 def store_challenge(conn, purpose: str, client_id: str | None = None) -> bytes:
     conn.execute("DELETE FROM webauthn_challenges WHERE expires_at <= ?", (iso(now()),))
-    if conn.execute("SELECT count(*) FROM webauthn_challenges").fetchone()[0] >= MAX_LIVE_CHALLENGES:
-        raise HTTPException(429, "rate_limited")
+    if purpose == "login":
+        if conn.execute("SELECT count(*) FROM webauthn_challenges WHERE purpose = 'login'").fetchone()[0] >= MAX_LIVE_LOGIN_CHALLENGES:
+            raise HTTPException(429, "rate_limited")
+    else:
+        conn.execute("DELETE FROM webauthn_challenges WHERE rowid IN (SELECT rowid FROM webauthn_challenges"
+                     " WHERE purpose = ? AND client_id IS ? ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+                     (purpose, client_id, REGISTER_CHALLENGES_PER_CLIENT - 1))
     challenge = secrets.token_bytes(32)
     conn.execute("INSERT INTO webauthn_challenges (challenge_sha256, purpose, client_id, expires_at) VALUES (?,?,?,?)",
                  (challenge_hash(challenge), purpose, client_id, iso(now() + CHALLENGE_TTL)))
@@ -108,10 +115,15 @@ def verify_login(settings, credential: dict, challenge: bytes, public_key: bytes
 
 # ---- Frame settings ----------------------------------------------------------------
 
-ENTITY = r"^(sensor|weather|calendar)\.[a-z0-9_]+$"
+# Home Assistant entity ids, each of the domain its field reads. dashboard.html and dashboard.js check the same patterns.
+SENSOR = r"^sensor\.[a-z0-9_]+$"
+WEATHER = r"^weather\.[a-z0-9_]+$"
+CALENDAR = r"^calendar\.[a-z0-9_]+$"
 HHMM = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 ZONES = available_timezones()
-Entity = Annotated[str, Field(max_length=100, pattern=ENTITY)]
+Sensor = Annotated[str, Field(max_length=100, pattern=SENSOR)]
+Weather = Annotated[str, Field(max_length=100, pattern=WEATHER)]
+Calendar = Annotated[str, Field(max_length=100, pattern=CALENDAR)]
 
 
 class FrameSettings(BaseModel):
@@ -125,10 +137,10 @@ class FrameSettings(BaseModel):
     zone: str | None = Field(default=None, max_length=64)
     zoneLabel: str | None = Field(default=None, min_length=1, max_length=12)
     mixAimor: bool | None = Field(default=None, strict=True)
-    roomTemperature: Entity | None = None
-    roomHumidity: Entity | None = None
-    weather: Entity | None = None
-    calendars: list[Entity] | None = Field(default=None, max_length=10)
+    roomTemperature: Sensor | None = None
+    roomHumidity: Sensor | None = None
+    weather: Weather | None = None
+    calendars: list[Calendar] | None = Field(default=None, max_length=10)
 
     @field_validator("zone")
     @classmethod

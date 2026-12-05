@@ -30,6 +30,8 @@ class Settings:
     web_photos_per_day: int = 200
     keep_display: int = 50
     inbox_hold_seconds: float = 45.0
+    # A client's uploads run one at a time; a second one waits this long for its turn
+    upload_wait_seconds: float = 60.0
 
     @property
     def origin(self) -> str:

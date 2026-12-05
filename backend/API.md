@@ -15,7 +15,9 @@ Base URL: the hub's public URL (`ATHENA_PUBLIC_URL`). All bodies are JSON unless
 | Feedback agent | `Authorization: Bearer ath_agent_…` | `feedback:read`, `feedback:ack`, `feedback:status` |
 
 **Admins** are people listed in `ATHENA_ADMIN_PERSONS` (comma-separated person ids). Admin is a property of the
-person, so all of that person's phones and browsers are admins.
+person, so all of that person's phones and browsers are admins. Person ids are handed out in pairing order, so the hub
+refuses to start if the list names an id nobody has yet (the next person to pair would get it). Pair first, read the
+id from `python -m athena_hub.admin clients` or the dashboard's You tab, then set it.
 
 ## Pairing and sessions
 
@@ -27,7 +29,8 @@ person, so all of that person's phones and browsers are admins.
 - Passkeys (WebAuthn, `webauthn` 3.x on the server, `navigator.credentials` in the browser):
   - `POST /v1/web/passkey/register/options` (session) → PublicKeyCredentialCreationOptions JSON
   - `POST /v1/web/passkey/register/verify` (session) `{credential}` → 201
-  - `POST /v1/web/passkey/login/options` → PublicKeyCredentialRequestOptions JSON (discoverable credentials, no allow-list)
+  - `POST /v1/web/passkey/login/options` → PublicKeyCredentialRequestOptions JSON (discoverable credentials, no allow-list).
+    20 per 5 minutes per address (IPv6: per /64), then 429 `rate_limited` with `Retry-After`.
   - `POST /v1/web/passkey/login/verify` `{credential}` → `{clientId, person, isAdmin}` and sets the session cookie
 - `POST /v1/web/logout` (session) → 204, clears the cookie. Also 204 with no valid session, so a stale tab can always log out.
 - Details the code settles:
@@ -37,7 +40,9 @@ person, so all of that person's phones and browsers are admins.
     only when `ATHENA_PUBLIC_URL` is `http://localhost…`. The WebAuthn rp id is that URL's host, the origin its scheme and host.
   - Challenges live server-side for 5 minutes and are used up on the first verify attempt, pass or fail. Passkeys require
     user verification and a resident key. Registering the same credential twice → 409 `already_registered`; any bad
-    credential → 400 `invalid_credential`.
+    credential → 400 `invalid_credential` (as is a `userHandle` that isn't the person's, or a sign count that didn't go up).
+    At most 500 login challenges are live at once across the hub (then 429). Registration challenges are kept per
+    browser: asking for a sixth drops that browser's oldest.
   - A passkey belongs to the browser client that registered it: logging in with it starts a new session for that client.
     Revoking (or unpairing) that browser ends its sessions and deletes its passkeys.
 
@@ -45,7 +50,9 @@ person, so all of that person's phones and browsers are admins.
 
 - `GET /v1/me` (phone, browser) → `{clientId, deviceName, person, isAdmin}`; `PATCH /v1/me`; `DELETE /v1/me` (unpair).
 - `POST /v1/photos` (phone, browser, visitor, receiver): raw image body, optional `Idempotency-Key` →
-  201 `{id, seq, sha1}`.
+  201 `{id, seq, sha1}`. A client's uploads are handled one at a time: a request that arrives while another from the same
+  client is in flight waits its turn (up to 60 s, then 429 `one_at_a_time` with `Retry-After`). A repeated
+  `Idempotency-Key` returns the stored photo with 200.
 - `GET /v1/me/photos?limit=50` (phone, browser) → `{items: [{id, seq, receivedAt, immich: pending|uploaded|failed, hidden, thumbUrl}]}`
   for the caller's person (all of that person's devices). `thumbUrl` is `/v1/me/photos/{id}/thumb.jpg`.
 - `POST /v1/me/photos/{id}/hide` (phone, browser; own person, or any photo for admins) → 204.
@@ -80,6 +87,9 @@ Frame settings object (every field optional; missing = keep the frame's own conf
   "roomTemperature": "sensor.x", "roomHumidity": "sensor.y", "weather": "weather.z", "calendars": ["calendar.a"]
 }
 ```
+
+Entity ids must be of the field's domain: `roomTemperature` and `roomHumidity` are `sensor.*`, `weather` is
+`weather.*`, each calendar is `calendar.*` (lower-case letters, digits and `_` after the dot).
 
 ## Feedback agent
 
