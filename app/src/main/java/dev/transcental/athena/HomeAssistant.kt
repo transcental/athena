@@ -6,8 +6,6 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
@@ -15,18 +13,11 @@ import java.time.ZonedDateTime
 class HomeAssistant {
     data class Reading(val value: Double?, val unit: String)
     data class Weather(val temperature: Double?, val unit: String, val condition: String)
-    data class Event(
-        val title: String,
-        val location: String,
-        val allDay: Boolean,
-        val start: LocalDateTime,
-        val end: LocalDateTime,
-    )
 
     @Volatile var room: Reading? = null; private set
     @Volatile var humidity: Reading? = null; private set
     @Volatile var weather: Weather? = null; private set
-    @Volatile var events: List<Event> = emptyList(); private set
+    @Volatile var events: List<CalendarEvent> = emptyList(); private set
     @Volatile var lastError: String? = null; private set
     @Volatile var lastSync = 0L; private set
 
@@ -57,7 +48,7 @@ class HomeAssistant {
             val zone = ZoneId.systemDefault()
             val start = LocalDate.now().atStartOfDay(zone)
             val end = start.plusDays(2)
-            val all = ArrayList<Event>()
+            val all = ArrayList<CalendarEvent>()
             for (entity in config.calendars) all += calendar(config, entity, start, end, zone)
             events = all.sortedWith(compareBy({ !it.allDay }, { it.start }))
             lastError = null
@@ -75,7 +66,7 @@ class HomeAssistant {
     private fun state(config: Config, entity: String): JSONObject =
         JSONObject(get(config, "${config.haUrl}/api/states/$entity"))
 
-    private fun calendar(config: Config, entity: String, start: ZonedDateTime, end: ZonedDateTime, zone: ZoneId): List<Event> {
+    private fun calendar(config: Config, entity: String, start: ZonedDateTime, end: ZonedDateTime, zone: ZoneId): List<CalendarEvent> {
         val url = "${config.haUrl}/api/calendars/$entity".toHttpUrl().newBuilder()
             .addQueryParameter("start", start.toOffsetDateTime().toString())
             .addQueryParameter("end", end.toOffsetDateTime().toString())
@@ -85,20 +76,14 @@ class HomeAssistant {
             val e = arr.getJSONObject(i)
             val s = e.getJSONObject("start")
             val en = e.getJSONObject("end")
-            val allDay = s.has("date")
-            Event(
+            CalendarEvent(
                 title = e.optString("summary").ifEmpty { "(no title)" },
-                location = e.optString("location"),
-                allDay = allDay,
-                start = parse(s, zone),
-                end = parse(en, zone),
+                allDay = s.has("date"),
+                start = Agenda.parseWhen(s, zone),
+                end = Agenda.parseWhen(en, zone),
             )
         }
     }
-
-    private fun parse(obj: JSONObject, zone: ZoneId): LocalDateTime =
-        if (obj.has("date")) LocalDate.parse(obj.getString("date")).atStartOfDay()
-        else OffsetDateTime.parse(obj.getString("dateTime")).atZoneSameInstant(zone).toLocalDateTime()
 
     private fun get(config: Config, url: String): String {
         val request = Request.Builder().url(url)

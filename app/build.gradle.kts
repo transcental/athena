@@ -11,8 +11,8 @@ android {
         // The frame runs Android 6.0.1
         minSdk = 23
         targetSdk = 23
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
         // Lets the app tell a real clock from the 1969 one the frame boots with
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
     }
@@ -40,4 +40,8 @@ dependencies {
     // QR codes for pairing (pure Java)
     implementation("com.google.zxing:core:3.5.4")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+
+    testImplementation("junit:junit:4.13.2")
+    // android.jar's org.json is stubs on the JVM; the settings and calendar parsing need the real one
+    testImplementation("org.json:json:20250517")
 }

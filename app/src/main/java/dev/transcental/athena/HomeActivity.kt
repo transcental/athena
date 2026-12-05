@@ -40,13 +40,16 @@ class HomeActivity : Activity() {
     private val inboxThread = Executors.newSingleThreadExecutor()
 
     private lateinit var configFile: File
-    @Volatile private var config: Config = Config.load(File("/nonexistent"))
+    /** The pushed config.json; [config] is this with the hub's frame settings laid over it. */
+    @Volatile private var baseConfig: Config = Config.load(File("/nonexistent"))
+    @Volatile private var config: Config = baseConfig
     private var configModified = -1L
 
     private lateinit var immich: Immich
     private val ha = HomeAssistant()
     private val factory = Factory()
     private lateinit var inbox: Inbox
+    private lateinit var hub: Hub
 
     /** SHA-1s of photos already shown straight from Quick Share, so the album copy isn't pushed to the front again. */
     private val sharedShown = HashSet<String>()
@@ -67,11 +70,14 @@ class HomeActivity : Activity() {
     private var lastStates = 0L
     private var lastCalendars = 0L
     private var lastFactory = 0L
+    private var lastSettings = 0L
+    private var lastHubCalendar = 0L
 
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.UK)
     private val shortDate = DateTimeFormatter.ofPattern("EEE d MMM", Locale.UK)
     private val longDate = DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.UK)
     private val dayFmt = DateTimeFormatter.ofPattern("EEE", Locale.UK)
+    private val stampFmt = DateTimeFormatter.ofPattern("EEE d MMM HH:mm", Locale.UK)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,6 +87,7 @@ class HomeActivity : Activity() {
         configFile = File(filesDir, "config.json")
         immich = Immich(filesDir)
         inbox = Inbox(filesDir) { file, sha1, from -> main.post { showShared(file, sha1, from) } }
+        hub = Hub(filesDir)
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
@@ -119,11 +126,23 @@ class HomeActivity : Activity() {
         if (modified == configModified) return
         configModified = modified
         try {
-            config = Config.load(configFile)
-            Log.i(TAG, "config loaded (immich=${config.hasImmich} ha=${config.hasHa} factory=${config.hasFactory})")
+            baseConfig = Config.load(configFile)
+            applySettings()
+            Log.i(TAG, "config loaded (immich=${config.hasImmich} ha=${config.hasHa} factory=${config.hasFactory} hub=${config.hasHub})")
         } catch (e: Exception) {
             Log.w(TAG, "config unreadable", e)
         }
+    }
+
+    /** Recomputes [config] from the pushed config and the hub's last good settings. */
+    private fun applySettings() {
+        val before = config
+        val settings = hub.settingsFor(baseConfig.hubUrl)
+        val next = if (baseConfig.hasHub && settings != null) baseConfig.withOverrides(settings) else baseConfig
+        config = next
+        // New entities should show without waiting out the usual interval
+        if (next.calendars != before.calendars) lastCalendars = 0L
+        if (listOf(next.roomTemperature, next.roomHumidity, next.weather) != listOf(before.roomTemperature, before.roomHumidity, before.weather)) lastStates = 0L
     }
 
     /** False until NTP has set the clock: the frame has no clock battery and boots in 1969. */
@@ -132,9 +151,17 @@ class HomeActivity : Activity() {
     private fun dataTick() {
         reloadConfig()
         if (!clockValid()) return
-        val c = config
         val now = SystemClock.elapsedRealtime()
         var changed = false
+        if (baseConfig.hasHub && due(lastSettings, 300, now)) {
+            if (hub.syncSettings(baseConfig)) {
+                applySettings()
+                main.post { updateNight() }
+                changed = true
+            }
+            lastSettings = now
+        }
+        val c = config
         if (c.hasHa && due(lastStates, if (dashboardVisible) 60 else 300, now)) {
             ha.syncStates(c); lastStates = now; changed = true
         }
@@ -143,6 +170,9 @@ class HomeActivity : Activity() {
         }
         if (c.hasFactory && due(lastFactory, if (dashboardVisible) 30 else 300, now)) {
             factory.sync(c); lastFactory = now; changed = true
+        }
+        if (c.hasHub && due(lastHubCalendar, if (dashboardVisible) 300 else 600, now)) {
+            hub.syncCalendar(c); lastHubCalendar = now; changed = true
         }
         if (changed) main.post { refreshText() }
     }
@@ -505,7 +535,7 @@ class HomeActivity : Activity() {
         renderAgenda(now.toLocalDateTime())
         renderFactory()
 
-        val updated = maxOf(ha.lastSync, factory.stats?.fetchedAt ?: 0L)
+        val updated = maxOf(ha.lastSync, factory.stats?.fetchedAt ?: 0L, hub.calendarSync)
         text(R.id.dashFooter, if (updated == 0L) "" else "Updated ${minutesAgo(updated)}")
     }
 
@@ -513,41 +543,71 @@ class HomeActivity : Activity() {
         val box = findViewById<LinearLayout>(R.id.agenda)
         box.removeAllViews()
         val today = LocalDate.now()
-        val todays = ha.events.filter { it.end.isAfter(now) && (it.start.toLocalDate() <= today) }
-        val tomorrows = ha.events.filter { it.start.toLocalDate() == today.plusDays(1) }
+        val haOn = config.hasHa && config.calendars.isNotEmpty()
+        val events = Agenda.merge(if (haOn) ha.events else emptyList(), if (config.hasHub) hub.events else emptyList())
+        val todays = events.filter { it.end.isAfter(now) && (it.start.toLocalDate() <= today) }
+        val tomorrows = events.filter { it.start.toLocalDate() == today.plusDays(1) }
 
         box.addView(label("Today", 22f, muted = true))
-        if (!config.hasHa || config.calendars.isEmpty()) {
+        if (!haOn && !config.hasHub) {
             box.addView(label("No calendar set up", 28f, muted = true, top = 16))
             return
         }
         if (todays.isEmpty()) box.addView(label("Nothing else today", 28f, muted = true, top = 16))
-        todays.take(6).forEach { box.addView(eventRow(it, now)) }
+        // Names get at most a third of the row, so the title always keeps most of it. Before the
+        // first layout the box has no width yet; it is half the screen, less the dashboard padding.
+        val namesMax = (if (box.width > 0) box.width else resources.displayMetrics.widthPixels / 2) / 3
+        todays.take(6).forEach { box.addView(eventRow(it, now, namesMax)) }
         if (tomorrows.isNotEmpty()) {
             box.addView(label("Tomorrow", 22f, muted = true, top = 24))
-            tomorrows.take(3).forEach { box.addView(eventRow(it, now)) }
+            tomorrows.take(3).forEach { box.addView(eventRow(it, now, namesMax)) }
         }
     }
 
-    private fun eventRow(e: HomeAssistant.Event, now: LocalDateTime): View {
+    private fun eventRow(e: CalendarEvent, now: LocalDateTime, namesMax: Int): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 16, 0, 0)
         }
         val current = !e.allDay && !e.start.isAfter(now) && e.end.isAfter(now)
-        row.addView(View(this).apply {
-            setBackgroundColor(if (current) Color.parseColor("#F2B84B") else Color.TRANSPARENT)
-            layoutParams = LinearLayout.LayoutParams(4, 40).apply { rightMargin = 12 }
-        })
-        row.addView(label(if (e.allDay) "All day" else e.start.format(timeFmt), 26f, muted = true).apply {
+        if (e.people.isEmpty()) {
+            row.addView(View(this).apply {
+                setBackgroundColor(if (current) Color.parseColor("#F2B84B") else Color.TRANSPARENT)
+                layoutParams = LinearLayout.LayoutParams(4, 40).apply { rightMargin = 12 }
+            })
+        } else {
+            // Each person's colour, split when the event is several people's
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(6, 40).apply { rightMargin = 10 }
+            }
+            e.people.forEach { p ->
+                bar.addView(View(this).apply {
+                    setBackgroundColor(Color.parseColor(p.colour))
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                })
+            }
+            row.addView(bar)
+        }
+        // The colours take the bar, so a current household event shows by its time not being muted
+        row.addView(label(if (e.allDay) "All day" else e.start.format(timeFmt), 26f, muted = !(current && e.people.isNotEmpty())).apply {
             layoutParams = LinearLayout.LayoutParams(120, LinearLayout.LayoutParams.WRAP_CONTENT)
         })
-        row.addView(label(e.title, 30f).apply {
+        row.addView(label(e.title ?: "Busy", 30f).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
+        if (e.people.isNotEmpty()) {
+            row.addView(label(Agenda.peopleLabel(e.people), 24f, muted = true).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = namesMax
+                setPadding(16, 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            })
+        }
         return row
     }
 
@@ -634,11 +694,13 @@ class HomeActivity : Activity() {
             "athena ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
             "clock valid: ${clockValid()}   now: ${ZonedDateTime.now()}",
             "config: ${if (configFile.exists()) "loaded" else "missing (${configFile.path})"}",
-            "  immich=${c.hasImmich} ha=${c.hasHa} factory=${c.hasFactory} mixAimor=${c.mixAimor}",
+            "  immich=${c.hasImmich} ha=${c.hasHa} factory=${c.hasFactory} hub=${c.hasHub} mixAimor=${c.mixAimor}",
+        ) + settingsDiagnostics() + listOf(
             "photos: ${immich.photos.size} cached (${allPhotos().size} in rotation), last sync ${ago(immich.lastSync)}, error: ${immich.lastError ?: "none"}",
             "home assistant: last sync ${ago(ha.lastSync)}, ${ha.events.size} events, error: ${ha.lastError ?: "none"}",
             "factory: ${factory.stats?.let { "ok ${ago(it.fetchedAt)}" } ?: "no data"}, error: ${factory.lastError ?: "none"}",
             "hub inbox: ${if (c.hasHub) (if (inbox.connected) "connected" else "not connected") else "not set up"}, error: ${inbox.lastError ?: "none"}",
+            "hub calendar: ${if (c.hasHub) "last sync ${ago(hub.calendarSync)}, ${hub.events.size} events from ${hub.calendarPeople} people" else "not set up"}, error: ${hub.calendarError ?: "none"}",
             "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
             "",
             "Tap to close.",
@@ -647,7 +709,31 @@ class HomeActivity : Activity() {
         findViewById<View>(R.id.diagnostics).visibility = View.VISIBLE
     }
 
+    /** Where each frame setting came from: the hub (admins, via the web dashboard) or config.json. */
+    private fun settingsDiagnostics(): List<String> {
+        if (!baseConfig.hasHub) return listOf("frame settings: all from config.json (hub not set up)")
+        val c = config
+        val settings = hub.settingsFor(baseConfig.hubUrl)
+        val parsed = settings?.let { FrameSettings.parse(it) }
+        val status = when {
+            settings == null -> "none from the hub yet"
+            hub.settingsCached -> "saved copy from ${stamp(hub.settingsAt)}, hub not reached since start"
+            else -> "fetched ${ago(hub.settingsAt)}"
+        }
+        val (fromHub, fromConfig) = FrameSettings.FIELDS.partition { parsed?.values?.containsKey(it) == true }
+        fun list(keys: List<String>) = keys.joinToString(", ") { "$it=${FrameSettings.show(c, it)}" }.ifEmpty { "none" }
+        return listOfNotNull(
+            "frame settings: $status, error: ${hub.settingsError ?: "none"}",
+            "  from hub: ${list(fromHub)}",
+            "  from config.json: ${list(fromConfig)}",
+            parsed?.invalid?.takeIf { it.isNotEmpty() }?.let { "  ignored (invalid on the hub): ${it.joinToString(", ")}" },
+        )
+    }
+
     // ---- Helpers ---------------------------------------------------------------------
+
+    private fun stamp(ms: Long) =
+        if (ms == 0L) "unknown time" else java.time.Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(stampFmt)
 
     private fun text(id: Int, value: String) {
         val v = findViewById<TextView>(id)
