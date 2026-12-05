@@ -1,0 +1,70 @@
+package dev.transcental.athena
+
+import org.json.JSONObject
+import java.io.File
+import java.time.LocalTime
+
+/**
+ * Settings and secrets, read from files/config.json in the app's private storage.
+ * The file is pushed over adb (scripts/push-config.sh) and never committed; see
+ * config/athena.example.json for the shape.
+ */
+data class Config(
+    val immichUrl: String,
+    val immichApiKey: String,
+    val immichAlbumId: String,
+    val haUrl: String,
+    val haToken: String,
+    val roomTemperature: String,
+    val roomHumidity: String,
+    val weather: String,
+    val calendars: List<String>,
+    val factoryUrl: String,
+    val factoryProxy: String,
+    val slideSeconds: Int,
+    val zoneId: String,
+    val zoneLabel: String,
+    val nightStart: LocalTime,
+    val nightEnd: LocalTime,
+    val dashboardSeconds: Int,
+    val mixAimor: Boolean,
+) {
+    val hasImmich get() = immichUrl.isNotEmpty() && immichApiKey.isNotEmpty() && immichAlbumId.isNotEmpty()
+    val hasHa get() = haUrl.isNotEmpty() && haToken.isNotEmpty()
+    val hasFactory get() = factoryUrl.isNotEmpty()
+
+    fun isNight(now: LocalTime): Boolean =
+        if (nightStart <= nightEnd) now >= nightStart && now < nightEnd
+        else now >= nightStart || now < nightEnd
+
+    companion object {
+        fun load(file: File): Config {
+            val root = if (file.exists()) JSONObject(file.readText()) else JSONObject()
+            val immich = root.optJSONObject("immich") ?: JSONObject()
+            val ha = root.optJSONObject("ha") ?: JSONObject()
+            val factory = root.optJSONObject("factory") ?: JSONObject()
+            val display = root.optJSONObject("display") ?: JSONObject()
+            val calendars = ha.optJSONArray("calendars")
+            return Config(
+                immichUrl = immich.optString("url").trimEnd('/'),
+                immichApiKey = immich.optString("apiKey"),
+                immichAlbumId = immich.optString("albumId"),
+                haUrl = ha.optString("url").trimEnd('/'),
+                haToken = ha.optString("token"),
+                roomTemperature = ha.optString("roomTemperature"),
+                roomHumidity = ha.optString("roomHumidity"),
+                weather = ha.optString("weather"),
+                calendars = (0 until (calendars?.length() ?: 0)).map { calendars!!.getString(it) },
+                factoryUrl = factory.optString("url"),
+                factoryProxy = factory.optString("proxy"),
+                slideSeconds = display.optInt("slideSeconds", 45).coerceIn(10, 600),
+                zoneId = display.optString("zone", "Europe/London"),
+                zoneLabel = display.optString("zoneLabel", "UK"),
+                nightStart = LocalTime.parse(display.optString("nightStart", "23:00")),
+                nightEnd = LocalTime.parse(display.optString("nightEnd", "07:00")),
+                dashboardSeconds = display.optInt("dashboardSeconds", 60).coerceIn(10, 600),
+                mixAimor = display.optBoolean("mixAimor", false),
+            )
+        }
+    }
+}

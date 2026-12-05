@@ -1,0 +1,28 @@
+{
+  "immich": {
+    "url": "https://photos.example.com",
+    "apiKey": "IMMICH_API_KEY (permissions: album.read, asset.read, asset.view)",
+    "albumId": "00000000-0000-4000-8000-000000000000"
+  },
+  "ha": {
+    "url": "https://home.example.com",
+    "token": "HOME_ASSISTANT_LONG_LIVED_TOKEN",
+    "roomTemperature": "sensor.living_room_temperature",
+    "roomHumidity": "sensor.living_room_humidity",
+    "weather": "weather.forecast_home",
+    "calendars": ["calendar.house"]
+  },
+  "factory": {
+    "url": "",
+    "proxy": "127.0.0.1:1056"
+  },
+  "display": {
+    "slideSeconds": 45,
+    "zone": "Europe/London",
+    "zoneLabel": "UK",
+    "nightStart": "23:00",
+    "nightEnd": "07:00",
+    "dashboardSeconds": 60,
+    "mixAimor": false
+  }
+}

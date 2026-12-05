@@ -1,0 +1,528 @@
+package dev.transcental.athena
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.io.File
+import java.time.Duration
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class HomeActivity : Activity() {
+    private val main = Handler(Looper.getMainLooper())
+    private val net = Executors.newSingleThreadScheduledExecutor()
+    private val photosNet = Executors.newSingleThreadScheduledExecutor()
+    private val decoder = Executors.newSingleThreadExecutor()
+
+    private lateinit var configFile: File
+    @Volatile private var config: Config = Config.load(File("/nonexistent"))
+    private var configModified = -1L
+
+    private lateinit var immich: Immich
+    private val ha = HomeAssistant()
+    private val factory = Factory()
+
+    private lateinit var slides: Array<ImageView>
+    private val slideBitmaps = arrayOfNulls<Bitmap>(2)
+    private var front = 0
+    private var queue = ArrayDeque<Immich.Photo>()
+    private var preparing = false
+
+    @Volatile private var dashboardVisible = false
+    private var night = false
+    private var shiftStep = 0
+
+    // Last fetch times, in elapsedRealtime
+    private var lastPhotos = 0L
+    private var lastStates = 0L
+    private var lastCalendars = 0L
+    private var lastFactory = 0L
+
+    private val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.UK)
+    private val shortDate = DateTimeFormatter.ofPattern("EEE d MMM", Locale.UK)
+    private val longDate = DateTimeFormatter.ofPattern("EEEE d MMMM", Locale.UK)
+    private val dayFmt = DateTimeFormatter.ofPattern("EEE", Locale.UK)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        setContentView(R.layout.activity_home)
+        Http.init(this)
+        configFile = File(filesDir, "config.json")
+        immich = Immich(filesDir)
+        reloadConfig()
+
+        slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
+        findViewById<View>(R.id.scrim).background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0x99000000.toInt(), 0x00000000),
+        ).apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            gradientRadius = 760f
+            setGradientCenter(0f, 1f)
+        }
+        setupGestures()
+
+        net.scheduleWithFixedDelay({ safely("data tick") { dataTick() } }, 0, 20, TimeUnit.SECONDS)
+        photosNet.scheduleWithFixedDelay({ safely("photo tick") { photoTick() } }, 2, 60, TimeUnit.SECONDS)
+        minuteTick.run()
+        main.postDelayed(slideTick, 1000)
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacksAndMessages(null)
+        net.shutdownNow()
+        photosNet.shutdownNow()
+        decoder.shutdownNow()
+        super.onDestroy()
+    }
+
+    @Deprecated("Home screen: Back does nothing")
+    override fun onBackPressed() {
+        if (dashboardVisible) hideDashboard()
+    }
+
+    // ---- Config and data -------------------------------------------------------------
+
+    private fun reloadConfig() {
+        val modified = if (configFile.exists()) configFile.lastModified() else 0L
+        if (modified == configModified) return
+        configModified = modified
+        try {
+            config = Config.load(configFile)
+            Log.i(TAG, "config loaded (immich=${config.hasImmich} ha=${config.hasHa} factory=${config.hasFactory})")
+        } catch (e: Exception) {
+            Log.w(TAG, "config unreadable", e)
+        }
+    }
+
+    /** False until NTP has set the clock: the frame has no clock battery and boots in 1969. */
+    private fun clockValid() = System.currentTimeMillis() > BuildConfig.BUILD_TIME - 86_400_000L
+
+    private fun dataTick() {
+        reloadConfig()
+        if (!clockValid()) return
+        val c = config
+        val now = SystemClock.elapsedRealtime()
+        var changed = false
+        if (c.hasHa && due(lastStates, if (dashboardVisible) 60 else 300, now)) {
+            ha.syncStates(c); lastStates = now; changed = true
+        }
+        if (c.hasHa && c.calendars.isNotEmpty() && due(lastCalendars, if (dashboardVisible) 300 else 900, now)) {
+            ha.syncCalendars(c); lastCalendars = now; changed = true
+        }
+        if (c.hasFactory && due(lastFactory, if (dashboardVisible) 30 else 300, now)) {
+            factory.sync(c); lastFactory = now; changed = true
+        }
+        if (changed) main.post { refreshText() }
+    }
+
+    private fun photoTick() {
+        if (!clockValid() || !config.hasImmich) return
+        val now = SystemClock.elapsedRealtime()
+        // Check more often while the album is still empty
+        if (due(lastPhotos, if (immich.photos.isEmpty()) 120 else 600, now)) {
+            immich.sync(config)
+            lastPhotos = now
+            main.post { refreshText() }
+        }
+    }
+
+    private fun due(last: Long, seconds: Int, now: Long) = last == 0L || now - last >= seconds * 1000L
+
+    private fun refreshSoon() {
+        net.execute { safely("refresh") { dataTick() } }
+    }
+
+    // ---- Slideshow -------------------------------------------------------------------
+
+    private val slideTick = object : Runnable {
+        override fun run() {
+            main.removeCallbacks(this)
+            if (!night) nextSlide()
+            main.postDelayed(this, config.slideSeconds * 1000L)
+        }
+    }
+
+    private fun nextSlide() {
+        if (preparing) return
+        if (queue.isEmpty()) queue = ArrayDeque(immich.photos.shuffled())
+        val photo = queue.removeFirstOrNull()
+        updateEmptyState()
+        if (photo == null) return
+        preparing = true
+        decoder.execute {
+            val bmp = try {
+                SlideComposer.compose(photo.file)
+            } catch (e: Throwable) {
+                Log.w(TAG, "could not compose ${photo.id}", e)
+                null
+            }
+            main.post {
+                preparing = false
+                if (bmp != null) showSlide(bmp)
+            }
+        }
+    }
+
+    /** Fades the new slide in over the current one, which stays opaque underneath. */
+    private fun showSlide(bmp: Bitmap) {
+        // Finish any fade still running first, so front points at the visible slide
+        slides[1 - front].animate().cancel()
+        val back = 1 - front
+        val incoming = slides[back]
+        val outgoing = slides[front]
+        incoming.animate().cancel()
+        incoming.setImageDrawable(BitmapDrawable(resources, bmp))
+        slideBitmaps[back] = bmp
+        incoming.alpha = 0f
+        incoming.bringToFront()
+        // Keep the overlay and other layers above the photos
+        listOf(R.id.scrim, R.id.empty, R.id.overlay, R.id.dashboard, R.id.night, R.id.status, R.id.diagnostics)
+            .forEach { findViewById<View>(it).bringToFront() }
+        incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                incoming.alpha = 1f
+                outgoing.setImageDrawable(null)
+                slideBitmaps[front]?.recycle()
+                slideBitmaps[front] = null
+                front = back
+            }
+        }).start()
+        updateEmptyState()
+    }
+
+    private fun updateEmptyState() {
+        val empty = findViewById<TextView>(R.id.empty)
+        val noPhotos = slideBitmaps.all { it == null }
+        empty.visibility = if (noPhotos) View.VISIBLE else View.GONE
+        empty.text = when {
+            !config.hasImmich -> "No photo album set up yet"
+            !clockValid() -> "Waiting for the clock to be set…"
+            immich.lastError != null && immich.photos.isEmpty() -> "Can't reach the photo album\n${immich.lastError}"
+            else -> "No photos yet: add some to the shared album"
+        }
+    }
+
+    // ---- Clocks, night and overlay ---------------------------------------------------
+
+    private val minuteTick = object : Runnable {
+        override fun run() {
+            refreshText()
+            updateNight()
+            // Shift the overlay a few pixels every 5 minutes so nothing burns in
+            if (LocalDateTime.now().minute % 5 == 0) {
+                shiftStep = (shiftStep + 1) % 9
+                val overlay = findViewById<View>(R.id.overlay)
+                overlay.translationX = ((shiftStep % 3) - 1) * 6f
+                overlay.translationY = ((shiftStep / 3) - 1) * 6f
+            }
+            val ms = System.currentTimeMillis()
+            main.postDelayed(this, 60_000 - ms % 60_000 + 50)
+        }
+    }
+
+    private fun updateNight() {
+        val isNight = config.isNight(LocalDateTime.now().toLocalTime())
+        if (isNight == night) return
+        night = isNight
+        findViewById<View>(R.id.night).visibility = if (night) View.VISIBLE else View.GONE
+        window.attributes = window.attributes.apply { screenBrightness = if (night) 0.02f else -1f }
+        if (!night) main.post(slideTick)
+    }
+
+    private fun refreshText() {
+        val now = ZonedDateTime.now()
+        val zone = try { ZoneId.of(config.zoneId) } catch (e: Exception) { ZoneId.of("Europe/London") }
+        val there = now.withZoneSameInstant(zone)
+        val outside = ha.weather?.temperature?.let { "${it.roundToInt()}°" } ?: ""
+
+        text(R.id.date, now.format(shortDate))
+        text(R.id.time, now.format(timeFmt))
+        text(R.id.zoneLabel, config.zoneLabel.uppercase(Locale.UK))
+        text(R.id.zoneTime, there.format(timeFmt) + if (there.toLocalDate() != now.toLocalDate()) " " + there.format(dayFmt) else "")
+        text(R.id.outside, outside)
+
+        text(R.id.nightTime, now.format(timeFmt))
+        text(R.id.nightSub, listOf("${config.zoneLabel} ${there.format(timeFmt)}", outside).filter { it.isNotBlank() }.joinToString("   "))
+
+        updateStatus()
+        updateEmptyState()
+        if (dashboardVisible) renderDashboard(now, there)
+    }
+
+    private fun updateStatus() {
+        val problems = ArrayList<String>()
+        if (!clockValid()) problems += "Clock not set"
+        if (config.hasImmich && immich.lastError != null) problems += "Photos offline"
+        if (config.hasHa && ha.lastError != null) problems += "Home Assistant offline"
+        val status = findViewById<TextView>(R.id.status)
+        status.visibility = if (problems.isEmpty()) View.GONE else View.VISIBLE
+        status.text = problems.joinToString(" · ")
+    }
+
+    // ---- Dashboard -------------------------------------------------------------------
+
+    private fun showDashboard() {
+        dashboardVisible = true
+        findViewById<View>(R.id.dashboard).apply { alpha = 0f; visibility = View.VISIBLE; animate().alpha(1f).setDuration(300).setListener(null).start() }
+        refreshText()
+        refreshSoon()
+        main.removeCallbacks(hideDashboardRunnable)
+        main.postDelayed(hideDashboardRunnable, config.dashboardSeconds * 1000L)
+    }
+
+    private val hideDashboardRunnable = Runnable { hideDashboard() }
+
+    private fun hideDashboard() {
+        dashboardVisible = false
+        main.removeCallbacks(hideDashboardRunnable)
+        val dash = findViewById<View>(R.id.dashboard)
+        dash.animate().alpha(0f).setDuration(600).setListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (!dashboardVisible) dash.visibility = View.GONE
+            }
+        }).start()
+    }
+
+    private fun renderDashboard(now: ZonedDateTime, there: ZonedDateTime) {
+        text(R.id.dashTime, now.format(timeFmt))
+        text(R.id.dashDate, now.format(longDate))
+        text(R.id.dashZoneLabel, config.zoneLabel.uppercase(Locale.UK))
+        text(R.id.dashZoneTime, there.format(timeFmt))
+        val diffH = Duration.ofSeconds((there.offset.totalSeconds - now.offset.totalSeconds).toLong()).toMinutes() / 60.0
+        val diff = (if (diffH >= 0) "+" else "−") + formatHours(abs(diffH))
+        text(R.id.dashZoneDiff, diff + if (there.toLocalDate() != now.toLocalDate()) " · " + there.format(dayFmt) else "")
+
+        text(R.id.roomTemp, ha.room?.value?.let { String.format(Locale.UK, "%.1f°", it) } ?: "–")
+        text(R.id.roomSub, ha.humidity?.value?.let { "${it.roundToInt()}% humidity" } ?: "")
+        text(R.id.outsideTemp, ha.weather?.temperature?.let { "${it.roundToInt()}°" } ?: "–")
+        text(R.id.outsideSub, ha.weather?.condition?.let { conditionName(it) } ?: "")
+
+        renderAgenda(now.toLocalDateTime())
+        renderFactory()
+
+        val updated = maxOf(ha.lastSync, factory.stats?.fetchedAt ?: 0L)
+        text(R.id.dashFooter, if (updated == 0L) "" else "Updated ${minutesAgo(updated)}")
+    }
+
+    private fun renderAgenda(now: LocalDateTime) {
+        val box = findViewById<LinearLayout>(R.id.agenda)
+        box.removeAllViews()
+        val today = LocalDate.now()
+        val todays = ha.events.filter { it.end.isAfter(now) && (it.start.toLocalDate() <= today) }
+        val tomorrows = ha.events.filter { it.start.toLocalDate() == today.plusDays(1) }
+
+        box.addView(label("Today", 22f, muted = true))
+        if (!config.hasHa || config.calendars.isEmpty()) {
+            box.addView(label("No calendar set up", 28f, muted = true, top = 16))
+            return
+        }
+        if (todays.isEmpty()) box.addView(label("Nothing else today", 28f, muted = true, top = 16))
+        todays.take(6).forEach { box.addView(eventRow(it, now)) }
+        if (tomorrows.isNotEmpty()) {
+            box.addView(label("Tomorrow", 22f, muted = true, top = 24))
+            tomorrows.take(3).forEach { box.addView(eventRow(it, now)) }
+        }
+    }
+
+    private fun eventRow(e: HomeAssistant.Event, now: LocalDateTime): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 16, 0, 0)
+        }
+        val current = !e.allDay && !e.start.isAfter(now) && e.end.isAfter(now)
+        row.addView(View(this).apply {
+            setBackgroundColor(if (current) Color.parseColor("#F2B84B") else Color.TRANSPARENT)
+            layoutParams = LinearLayout.LayoutParams(4, 40).apply { rightMargin = 12 }
+        })
+        row.addView(label(if (e.allDay) "All day" else e.start.format(timeFmt), 26f, muted = true).apply {
+            layoutParams = LinearLayout.LayoutParams(120, LinearLayout.LayoutParams.WRAP_CONTENT)
+        })
+        row.addView(label(e.title, 30f).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        return row
+    }
+
+    private fun renderFactory() {
+        val box = findViewById<LinearLayout>(R.id.factory)
+        box.removeAllViews()
+        box.addView(label("Software factory", 22f, muted = true))
+        if (!config.hasFactory) {
+            box.addView(label("Not connected yet", 28f, muted = true, top = 16))
+            return
+        }
+        val s = factory.stats
+        if (s == null) {
+            box.addView(label(factory.lastError?.let { "Can't reach pictor" } ?: "Loading…", 28f, muted = true, top = 16))
+            return
+        }
+        val counts = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 12, 0, 8) }
+        counts.addView(count(s.working, "running", "#6CCB8F"))
+        counts.addView(count(s.waiting, "waiting", if (s.waiting > 0) "#F2B84B" else "#9AA3AF"))
+        counts.addView(count(s.idle, "idle", "#9AA3AF"))
+        box.addView(counts)
+        s.agents.filter { it.status != "idle" }.take(4).forEach { a ->
+            val colour = when (a.status) {
+                "running", "initializing" -> "#6CCB8F"
+                "error" -> "#EF6B6B"
+                else -> "#F2B84B"
+            }
+            box.addView(label("●  ${a.project}  ·  ${formatDuration(a.sinceS)}", 24f, top = 6).apply { setTextColor(Color.parseColor(colour)) })
+        }
+        if (s.windows.isNotEmpty()) {
+            box.addView(label(s.windows.joinToString("   ") { "${it.label} ${it.usedPct}%" }, 24f, top = 16))
+        }
+        val health = listOfNotNull(
+            s.tempC?.let { "${it.roundToInt()}°C" },
+            s.cpuPct?.let { "CPU ${it.roundToInt()}%" },
+            s.memUsedPct?.let { "RAM $it%" },
+            if (s.undervoltage) "undervoltage" else null,
+        )
+        if (health.isNotEmpty()) box.addView(label("pictor  " + health.joinToString(" · "), 20f, muted = true, top = 12))
+    }
+
+    private fun count(n: Int, what: String, colour: String): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        col.addView(label(n.toString(), 52f).apply { setTextColor(Color.parseColor(colour)) })
+        col.addView(label(what, 20f, muted = true))
+        return col
+    }
+
+    // ---- Gestures and diagnostics ----------------------------------------------------
+
+    private fun setupGestures() {
+        val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                val diag = findViewById<View>(R.id.diagnostics)
+                when {
+                    diag.visibility == View.VISIBLE -> diag.visibility = View.GONE
+                    dashboardVisible -> hideDashboard()
+                    else -> showDashboard()
+                }
+                return true
+            }
+
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (abs(vx) > abs(vy) && !dashboardVisible && !night) main.post(slideTick)
+                return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                showDiagnostics()
+            }
+        })
+        findViewById<View>(R.id.root).setOnTouchListener { _, ev -> detector.onTouchEvent(ev) }
+    }
+
+    private fun showDiagnostics() {
+        val c = config
+        val rt = Runtime.getRuntime()
+        val lines = listOf(
+            "athena ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            "clock valid: ${clockValid()}   now: ${ZonedDateTime.now()}",
+            "config: ${if (configFile.exists()) "loaded" else "missing (${configFile.path})"}",
+            "  immich=${c.hasImmich} ha=${c.hasHa} factory=${c.hasFactory} mixAimor=${c.mixAimor} (not built yet)",
+            "photos: ${immich.photos.size} cached, last sync ${ago(immich.lastSync)}, error: ${immich.lastError ?: "none"}",
+            "home assistant: last sync ${ago(ha.lastSync)}, ${ha.events.size} events, error: ${ha.lastError ?: "none"}",
+            "factory: ${factory.stats?.let { "ok ${ago(it.fetchedAt)}" } ?: "no data"}, error: ${factory.lastError ?: "none"}",
+            "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
+            "",
+            "Tap to close.",
+        )
+        text(R.id.diagnosticsText, lines.joinToString("\n"))
+        findViewById<View>(R.id.diagnostics).visibility = View.VISIBLE
+    }
+
+    // ---- Helpers ---------------------------------------------------------------------
+
+    private fun text(id: Int, value: String) {
+        val v = findViewById<TextView>(id)
+        if (v.text.toString() != value) v.text = value
+    }
+
+    private fun label(value: String, size: Float, muted: Boolean = false, top: Int = 0) = TextView(this).apply {
+        text = value
+        textSize = size
+        includeFontPadding = false
+        setTextColor(Color.parseColor(if (muted) "#9AA3AF" else "#ECEFF4"))
+        fontFeatureSettings = "tnum"
+        setPadding(0, top, 0, 0)
+    }
+
+    private fun minutesAgo(ms: Long): String {
+        val m = (System.currentTimeMillis() - ms) / 60_000
+        return if (m < 1) "just now" else "$m min ago"
+    }
+
+    private fun ago(ms: Long) = if (ms == 0L) "never" else minutesAgo(ms)
+
+    private fun formatHours(h: Double) = if (h % 1.0 == 0.0) "${h.toInt()}h" else String.format(Locale.UK, "%.1fh", h)
+
+    private fun formatDuration(s: Long) = when {
+        s < 3600 -> "${s / 60}m"
+        else -> "${s / 3600}h ${(s % 3600) / 60}m"
+    }
+
+    private fun conditionName(c: String) = when (c) {
+        "clear-night" -> "Clear"
+        "cloudy" -> "Cloudy"
+        "exceptional" -> "Unusual weather"
+        "fog" -> "Fog"
+        "hail" -> "Hail"
+        "lightning", "lightning-rainy" -> "Thunderstorms"
+        "partlycloudy" -> "Partly cloudy"
+        "pouring" -> "Heavy rain"
+        "rainy" -> "Rain"
+        "snowy" -> "Snow"
+        "snowy-rainy" -> "Sleet"
+        "sunny" -> "Sunny"
+        "windy", "windy-variant" -> "Windy"
+        else -> c
+    }
+
+    private inline fun safely(what: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Throwable) {
+            Log.e(TAG, "$what failed", e)
+        }
+    }
+
+    companion object {
+        private const val TAG = "athena"
+    }
+}
