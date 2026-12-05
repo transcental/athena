@@ -1,16 +1,8 @@
 import { API_BASE } from './config';
+import { ApiError, parseError } from './errors';
 import { getSession, signOut, type Me, type Person } from './session';
 
-/** A failed call. `code` is the hub's `detail` (e.g. `daily_limit`), or `network` / `http_<status>`. */
-export class ApiError extends Error {
-  constructor(
-    public status: number,
-    public code: string,
-    public retryAfter?: number,
-  ) {
-    super(code);
-  }
-}
+export { ApiError };
 
 type Options = { method?: string; json?: unknown; form?: FormData; auth?: boolean; timeoutMs?: number };
 
@@ -19,18 +11,11 @@ export function authHeader(): Record<string, string> {
   return s.status === 'paired' ? { Authorization: `Bearer ${s.token}` } : {};
 }
 
+/** parseError, plus signing out when the hub says the token is gone. */
 export async function errorFrom(status: number, body: string, headers?: Record<string, string> | Headers): Promise<ApiError> {
-  let code = `http_${status}`;
-  try {
-    const detail = (JSON.parse(body) as { detail?: unknown }).detail;
-    if (typeof detail === 'string') code = detail;
-  } catch {
-    // Not JSON (a proxy error page, say)
-  }
-  const raw = headers instanceof Headers ? headers.get('retry-after') : headers?.['retry-after'] ?? headers?.['Retry-After'];
-  const retryAfter = raw ? Number(raw) : undefined;
+  const error = parseError(status, body, headers);
   if (status === 401) await signOut('revoked');
-  return new ApiError(status, code, Number.isFinite(retryAfter) ? retryAfter : undefined);
+  return error;
 }
 
 export async function request<T>(path: string, opts: Options = {}): Promise<T> {

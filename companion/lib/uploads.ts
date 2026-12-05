@@ -3,24 +3,19 @@ import { randomUUID } from 'expo-crypto';
 import { Directory, File, Paths, UploadType } from 'expo-file-system';
 import { useSyncExternalStore } from 'react';
 
-import { ApiError, authHeader, errorFrom } from './api';
+import { authHeader } from './api';
 import { API_BASE } from './config';
-import { getSession, onSignOut } from './session';
+import { ApiError } from './errors';
+import { drainQueue, migrateItems, sendItem, type QueueItem } from './queue';
+import { getSession, onSignOut, signOut } from './session';
 
 // Photos wait here until the hub has them. Each keeps the Idempotency-Key it was given when it was picked,
-// so a retry after a lost response can't put the same photo on the frame twice.
-export type QueueItem = {
-  key: string;
-  uri: string;
-  mimeType: string;
-  addedAt: number;
-  state: 'waiting' | 'sending' | 'failed';
-  error?: string;
-};
+// so a retry after a lost response can't put the same photo on the frame twice. The decisions (retries,
+// permanent failures, sign-out on 401) live in queue.ts so they can be tested; this file does the I/O.
+export type { QueueItem };
 export type QueueState = { items: QueueItem[]; progress: Record<string, number>; sent: number; running: boolean };
 
 const STORAGE = 'athena.queue';
-const RETRIES_WHEN_BUSY = 5;
 const MIME: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -30,8 +25,6 @@ const MIME: Record<string, string> = {
   webp: 'image/webp',
   avif: 'image/avif',
 };
-// Codes that won't change on retry: the item stays as "failed" until it's removed
-const PERMANENT = new Set(['too_large', 'unsupported_type', 'unreadable_image', 'too_many_pixels', 'http_400']);
 
 let state: QueueState = { items: [], progress: {}, sent: 0, running: false };
 let loaded: Promise<void> | null = null;
@@ -58,16 +51,37 @@ function queueDir(): Directory {
   return dir;
 }
 
+/** The item's file in this install's documents folder (its absolute path can change between app updates). */
+function fileOf(item: QueueItem): File {
+  return new File(queueDir(), item.file);
+}
+
+/** For showing a thumbnail. */
+export function queueUri(item: QueueItem): string {
+  return fileOf(item).uri;
+}
+
+function deleteFile(item: QueueItem) {
+  try {
+    fileOf(item).delete();
+  } catch {
+    // Already gone
+  }
+}
+
 async function persist() {
   await AsyncStorage.setItem(STORAGE, JSON.stringify(state.items));
 }
 
 function load(): Promise<void> {
   loaded ??= (async () => {
-    const raw = await AsyncStorage.getItem(STORAGE);
-    const items = raw ? (JSON.parse(raw) as QueueItem[]) : [];
-    // An upload that was running when the app died is simply sent again (same key)
-    emit({ items: items.map((i) => (i.state === 'sending' ? { ...i, state: 'waiting' } : i)) });
+    let raw: unknown = [];
+    try {
+      raw = JSON.parse((await AsyncStorage.getItem(STORAGE)) ?? '[]');
+    } catch {
+      // Unreadable: start empty rather than never sending again
+    }
+    emit({ items: migrateItems(raw) });
   })();
   return loaded;
 }
@@ -95,13 +109,14 @@ export async function enqueue(photos: { uri: string; mimeType?: string | null }[
     const key = randomUUID();
     const source = new File(photo.uri);
     const ext = source.extension || '.jpg';
-    const dest = new File(dir, `${key}${ext.startsWith('.') ? ext : `.${ext}`}`);
+    const name = `${key}${ext.startsWith('.') ? ext : `.${ext}`}`;
+    const dest = new File(dir, name);
     try {
       await source.move(dest);
     } catch {
       await source.copy(dest);
     }
-    added.push({ key, uri: dest.uri, mimeType: mimeFor(photo.uri, photo.mimeType), addedAt: Date.now(), state: 'waiting' });
+    added.push({ key, file: name, mimeType: mimeFor(photo.uri, photo.mimeType), addedAt: Date.now(), state: 'waiting' });
     keys.push(key);
   }
   emit({ items: [...state.items, ...added] });
@@ -113,11 +128,7 @@ export async function enqueue(photos: { uri: string; mimeType?: string | null }[
 export async function remove(key: string) {
   const item = state.items.find((i) => i.key === key);
   if (!item || item.state === 'sending') return;
-  try {
-    new File(item.uri).delete();
-  } catch {
-    // Already gone
-  }
+  deleteFile(item);
   emit({ items: state.items.filter((i) => i.key !== key) });
   await persist();
 }
@@ -130,33 +141,25 @@ export async function retryAll() {
   await processQueue();
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-async function send(item: QueueItem): Promise<void> {
-  const file = new File(item.uri);
-  if (!file.exists) throw new ApiError(0, 'unreadable_image');
-  for (let attempt = 0; ; attempt++) {
-    let result;
-    try {
-      result = await file.upload(`${API_BASE}/v1/photos`, {
+function send(item: QueueItem): Promise<void> {
+  return sendItem(item, {
+    upload: async (it) => {
+      const file = fileOf(it);
+      if (!file.exists) throw new ApiError(0, 'unreadable_image');
+      const result = await file.upload(`${API_BASE}/v1/photos`, {
         uploadType: UploadType.BINARY_CONTENT,
-        headers: { ...authHeader(), 'Content-Type': item.mimeType, 'Idempotency-Key': item.key },
+        headers: { ...authHeader(), 'Content-Type': it.mimeType, 'Idempotency-Key': it.key },
         onProgress: ({ bytesSent, totalBytes }) => {
-          if (totalBytes > 0) emit({ progress: { ...state.progress, [item.key]: bytesSent / totalBytes } });
+          if (totalBytes > 0) emit({ progress: { ...state.progress, [it.key]: bytesSent / totalBytes } });
         },
       });
-    } catch {
-      throw new ApiError(0, 'network');
-    }
-    if (result.status >= 200 && result.status < 300) return;
-    const error = await errorFrom(result.status, result.body, result.headers);
-    // The hub takes one upload per device at a time (the iOS extension may be sending too)
-    if (error.code === 'one_at_a_time' && attempt < RETRIES_WHEN_BUSY) {
-      await sleep((error.retryAfter ?? 2) * 1000);
-      continue;
-    }
-    throw error;
-  }
+      return { status: result.status, body: result.body, headers: result.headers };
+    },
+    sleep,
+    unauthorized: () => signOut('revoked'),
+  });
 }
 
 /** Sends waiting photos one at a time. Safe to call often: only one loop runs. */
@@ -165,32 +168,16 @@ export async function processQueue(): Promise<void> {
   if (state.running || getSession().status !== 'paired') return;
   emit({ running: true });
   try {
-    for (;;) {
-      const item = state.items.find((i) => i.state === 'waiting');
-      if (!item) break;
-      update(item.key, { state: 'sending', error: undefined });
-      try {
-        await send(item);
-        try {
-          new File(item.uri).delete();
-        } catch {
-          // Already gone
-        }
+    await drainQueue({
+      next: () => state.items.find((i) => i.state === 'waiting'),
+      update,
+      sent: (item) => {
+        deleteFile(item);
         emit({ items: state.items.filter((i) => i.key !== item.key), sent: state.sent + 1 });
-        await persist();
-      } catch (e) {
-        const code = e instanceof ApiError ? e.code : 'network';
-        if (PERMANENT.has(code)) {
-          update(item.key, { state: 'failed', error: code });
-          await persist();
-          continue;
-        }
-        // Network trouble, limits, a revoked token: stop and try again later (on next open or Retry)
-        update(item.key, { state: 'waiting', error: code });
-        await persist();
-        break;
-      }
-    }
+      },
+      persist,
+      send,
+    });
   } finally {
     const progress = { ...state.progress };
     for (const key of Object.keys(progress)) if (!state.items.some((i) => i.key === key && i.state === 'sending')) delete progress[key];
@@ -200,13 +187,7 @@ export async function processQueue(): Promise<void> {
 
 onSignOut(async () => {
   await load();
-  for (const item of state.items) {
-    try {
-      new File(item.uri).delete();
-    } catch {
-      // Already gone
-    }
-  }
+  for (const item of state.items) deleteFile(item);
   emit({ items: [], progress: {}, sent: 0 });
   await AsyncStorage.removeItem(STORAGE);
 });

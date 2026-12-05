@@ -8,7 +8,7 @@ import { Body, Button, Card, ErrorText, ProgressBar, Screen, Title, useColours }
 import { api, authHeader, describeError, ApiError, type MyPhoto } from '../../lib/api';
 import { API_BASE } from '../../lib/config';
 import { useSession } from '../../lib/session';
-import { enqueue, remove, retryAll, useQueue, type QueueItem } from '../../lib/uploads';
+import { enqueue, queueUri, remove, retryAll, useQueue, type QueueItem } from '../../lib/uploads';
 
 const IMMICH: Record<MyPhoto['immich'], string> = { pending: 'Saving to the album', uploaded: 'In the album', failed: "Couldn't save to the album" };
 
@@ -158,7 +158,7 @@ function QueueRow({ item, progress }: { item: QueueItem; progress?: number }) {
           : 'Waiting';
   return (
     <View style={styles.row}>
-      <Image source={{ uri: item.uri }} style={styles.small} />
+      <Image source={{ uri: queueUri(item) }} style={styles.small} />
       <View style={{ flex: 1, gap: 6 }}>
         <Body muted>{status}</Body>
         {item.state === 'sending' ? <ProgressBar value={progress ?? 0} /> : null}
