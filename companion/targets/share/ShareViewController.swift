@@ -4,12 +4,9 @@ import UIKit
 import UniformTypeIdentifiers
 
 // Share extension: copies the shared photos into the App Group outbox untouched (HEIC stays HEIC), then
-// uploads each one to POST /v1/photos with a background URLSession. "Done" can be tapped at any time and
-// the system finishes the transfers. The app is never opened.
-
-private let maxAge: TimeInterval = 24 * 3600
-// Leftovers younger than this may still be in flight from an earlier share
-private let leftoverAge: TimeInterval = 120
+// uploads them to POST /v1/photos with a background URLSession, at most two at a time (UploadPacer.swift).
+// "Done" can be tapped at any time: whatever hasn't started yet is handed to the system then, and it
+// finishes the transfers. The app is never opened.
 
 /// Reads what the app stored with expo-secure-store 58.0.3 (`keychainService: "athena"`): service
 /// "athena:no-auth", account = the key's UTF-8 bytes. No access group in the query, so every group this
@@ -70,46 +67,85 @@ final class ShareModel: ObservableObject {
 /// and the system may reuse an extension process for the next share.
 final class Uploader: NSObject, URLSessionDataDelegate {
   static let shared = Uploader()
+  /// Two in flight keeps the line busy while one is being stored, without leaning on the hub's queue.
+  static let maxInFlight = 2
 
   private let lock = NSLock()
-  private var sent: [Int: Int64] = [:]
-  private var expected: [Int: Int64] = [:]
-  private var mine = Set<Int>()
+  // Progress of this share's files, by file name
+  private var sent: [String: Int64] = [:]
+  private var expected: [String: Int64] = [:]
+  private var mine = Set<String>()
+  private var pacer = UploadPacer(limit: Uploader.maxInFlight)
+  private var api: URL?
+  private var token: String?
   weak var model: ShareModel?
 
   lazy var session: URLSession = {
     let config = URLSessionConfiguration.background(withIdentifier: "\(Shared.appBundleId).share-uploads")
     config.sharedContainerIdentifier = Shared.appGroup
-    // The hub takes one upload per device at a time
+    // Not enough on its own (HTTP/2 multiplexes requests on one connection): UploadPacer caps the tasks
     config.httpMaximumConnectionsPerHost = 1
     config.isDiscretionary = false
     config.sessionSendsLaunchEvents = true
     return URLSession(configuration: config, delegate: self, delegateQueue: nil)
   }()
 
+  /// Queues files and starts as many as the cap allows; the rest start as earlier ones finish.
+  func send(_ files: [URL], api: URL, token: String, counted: Bool) {
+    lock.lock()
+    self.api = api
+    self.token = token
+    if counted {
+      // A reused process: forget the finished files of an earlier share so they don't skew the progress
+      sent = sent.filter { mine.contains($0.key) }
+      expected = expected.filter { mine.contains($0.key) }
+      for file in files {
+        mine.insert(file.lastPathComponent)
+        sent[file.lastPathComponent] = 0
+        expected[file.lastPathComponent] = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+      }
+    }
+    let start = pacer.add(files.map { UploadJob(file: $0, counted: counted) })
+    lock.unlock()
+    start.forEach(begin)
+  }
+
+  /// The extension is closing: give everything still waiting to the background session now, since this
+  /// process won't be around to start it later.
+  func handOff() {
+    lock.lock()
+    let jobs = pacer.takeAll()
+    lock.unlock()
+    jobs.forEach(begin)
+  }
+
   /// The file name is `<Idempotency-Key>.<ext>`, so a retry of the same file reuses its key.
-  func upload(_ file: URL, api: URL, token: String, counted: Bool) {
+  private func begin(_ job: UploadJob) {
+    lock.lock()
+    let api = self.api
+    let token = self.token
+    lock.unlock()
+    guard let api, let token else { return }
     var request = URLRequest(url: api.appendingPathComponent("v1/photos"))
     request.httpMethod = "POST"
     // Set per request: background sessions don't reliably keep Authorization from httpAdditionalHeaders
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    request.setValue(mimeType(for: file), forHTTPHeaderField: "Content-Type")
-    request.setValue(file.deletingPathExtension().lastPathComponent, forHTTPHeaderField: "Idempotency-Key")
-    let task = session.uploadTask(with: request, fromFile: file)
-    task.taskDescription = file.lastPathComponent
-    if counted {
-      lock.lock()
-      mine.insert(task.taskIdentifier)
-      expected[task.taskIdentifier] = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-      lock.unlock()
-    }
+    request.setValue(mimeType(for: job.file), forHTTPHeaderField: "Content-Type")
+    request.setValue(job.file.deletingPathExtension().lastPathComponent, forHTTPHeaderField: "Idempotency-Key")
+    let task = session.uploadTask(with: request, fromFile: job.file)
+    task.taskDescription = job.name
     task.resume()
   }
 
-  /// Names of files that already have a task in this session.
-  func inFlight() async -> Set<String> {
+  /// Names of outbox files that are being sent or waiting to be: tasks already in the background session
+  /// (perhaps from an earlier share, and then counted against the cap) plus this process's queue.
+  func busy() async -> Set<String> {
     let tasks = await session.allTasks
-    return Set(tasks.filter { $0.state == .running || $0.state == .suspended }.compactMap(\.taskDescription))
+    let running = Set(tasks.filter { $0.state == .running || $0.state == .suspended }.compactMap(\.taskDescription))
+    return lock.withLock {
+      pacer.adopt(running)
+      return pacer.busy
+    }
   }
 
   private func mimeType(for file: URL) -> String {
@@ -118,10 +154,11 @@ final class Uploader: NSObject, URLSessionDataDelegate {
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
                   totalBytesExpectedToSend: Int64) {
+    guard let name = task.taskDescription else { return }
     lock.lock()
-    guard mine.contains(task.taskIdentifier) else { lock.unlock(); return }
-    sent[task.taskIdentifier] = totalBytesSent
-    if totalBytesExpectedToSend > 0 { expected[task.taskIdentifier] = totalBytesExpectedToSend }
+    guard mine.contains(name) else { lock.unlock(); return }
+    sent[name] = totalBytesSent
+    if totalBytesExpectedToSend > 0 { expected[name] = totalBytesExpectedToSend }
     let done = sent.values.reduce(0, +)
     let all = expected.values.reduce(0, +)
     lock.unlock()
@@ -137,10 +174,13 @@ final class Uploader: NSObject, URLSessionDataDelegate {
       // Sent (2xx), or it can never succeed (400/413/415/422, or the token is gone)
       try? FileManager.default.removeItem(at: file)
     }
+    let name = task.taskDescription ?? ""
     lock.lock()
-    let counted = mine.remove(task.taskIdentifier) != nil
-    if counted { sent[task.taskIdentifier] = expected[task.taskIdentifier] }
+    let counted = mine.remove(name) != nil
+    if counted { sent[name] = expected[name] }
+    let next = pacer.finished(name)
     lock.unlock()
+    next.forEach(begin)
     guard counted else { return }
     let message: String? = switch status {
     case 200..<300: nil
@@ -171,6 +211,7 @@ class ShareViewController: UIViewController {
     // A swipe-down would cancel the extension mid-copy; Done is the way out
     isModalInPresentation = true
     let host = UIHostingController(rootView: ShareView(model: model) { [weak self] in
+      Uploader.shared.handOff()
       self?.extensionContext?.completeRequest(returningItems: nil)
     })
     addChild(host)
@@ -209,29 +250,32 @@ class ShareViewController: UIViewController {
     }
     model.total = staged.count
     model.phase = .sending
-    for file in staged { Uploader.shared.upload(file, api: api, token: token, counted: true) }
-    // Earlier shares that never got through ride along, with their original keys
-    for file in leftovers { Uploader.shared.upload(file, api: api, token: token, counted: false) }
+    Uploader.shared.send(staged, api: api, token: token, counted: true)
+    // Earlier shares that never got through follow, with their original keys
+    Uploader.shared.send(leftovers, api: api, token: token, counted: false)
   }
 
-  /// Deletes outbox files older than a day; returns older leftovers that have no running upload.
+  /// Deletes outbox files older than a day; returns older leftovers that aren't being sent. Files that are
+  /// being sent (or waiting their turn) are never touched, whatever their age.
   private func tidy(_ outbox: URL) async -> [URL] {
     let fm = FileManager.default
-    let busy = await Uploader.shared.inFlight()
+    let busy = await Uploader.shared.busy()
     let files = (try? fm.contentsOfDirectory(at: outbox, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
     var leftovers: [URL] = []
     for file in files {
-      let age = Date().timeIntervalSince((try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date())
-      if age > maxAge {
-        try? fm.removeItem(at: file)
-      } else if age > leftoverAge, !busy.contains(file.lastPathComponent) {
-        leftovers.append(file)
+      let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+      switch OutboxPolicy.action(age: Date().timeIntervalSince(modified), busy: busy.contains(file.lastPathComponent)) {
+      case .delete: try? fm.removeItem(at: file)
+      case .resend: leftovers.append(file)
+      case .keep: break
       }
     }
     return leftovers
   }
 
-  /// Copies the original file (no decoding) to `outbox/<uuid>.<ext>`.
+  /// Copies the original file (no decoding) to `outbox/<uuid>.<ext>`, dated now: copyItem keeps the
+  /// source's modification date, and tidy() and the app judge an outbox file's age by it, so a photo taken
+  /// last week would otherwise look a week old and could be deleted before it was sent.
   private func stage(_ provider: NSItemProvider, into outbox: URL) async -> URL? {
     // Prefer the most specific image type offered (public.heic over public.image)
     let type = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true } ?? UTType.image.identifier
@@ -243,6 +287,7 @@ class ShareViewController: UIViewController {
           let dest = outbox.appendingPathComponent("\(key).\(ext.lowercased())")
           do {
             try FileManager.default.copyItem(at: url, to: dest)
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: dest.path)
             done.resume(returning: dest)
           } catch {
             done.resume(returning: nil)
