@@ -3,6 +3,9 @@ import * as SecureStore from 'expo-secure-store';
 import { useSyncExternalStore } from 'react';
 
 import { API_BASE, KEYCHAIN_GROUP } from './config';
+import { restoreSession, type Me, type Session } from './restore';
+
+export type { Me, Person, Session } from './restore';
 
 // The iOS share extension reads these two items (targets/share/ShareViewController.swift): service
 // "athena:no-auth", account "deviceToken" / "apiBase". That is expo-secure-store 58.0.3's layout, which
@@ -15,14 +18,6 @@ const STORE: SecureStore.SecureStoreOptions = {
 const TOKEN = 'deviceToken';
 const API = 'apiBase';
 const ME = 'athena.me';
-
-export type Person = { id?: string; name: string; colour?: string | null };
-export type Me = { clientId?: string; deviceName?: string; person: Person | null; isAdmin?: boolean };
-
-export type Session =
-  | { status: 'loading' }
-  | { status: 'unpaired'; reason?: 'revoked' }
-  | { status: 'paired'; token: string; me: Me | null };
 
 let state: Session = { status: 'loading' };
 let loading: Promise<Session> | null = null;
@@ -52,15 +47,17 @@ export function useSession(): Session {
 export function loadSession(): Promise<Session> {
   if (state.status !== 'loading') return Promise.resolve(state);
   loading ??= (async () => {
-    const token = await SecureStore.getItemAsync(TOKEN, STORE);
-    if (!token) {
-      set({ status: 'unpaired' });
-      return state;
-    }
-    const cached = await AsyncStorage.getItem(ME);
-    // Keep the extension's copy of the hub URL in step with this build
-    if ((await SecureStore.getItemAsync(API, STORE)) !== API_BASE) await SecureStore.setItemAsync(API, API_BASE, STORE);
-    set({ status: 'paired', token, me: cached ? (JSON.parse(cached) as Me) : null });
+    const next = await restoreSession(
+      {
+        getToken: () => SecureStore.getItemAsync(TOKEN, STORE),
+        deleteToken: () => SecureStore.deleteItemAsync(TOKEN, STORE),
+        getApiBase: () => SecureStore.getItemAsync(API, STORE),
+        setApiBase: (value) => SecureStore.setItemAsync(API, value, STORE),
+        getCachedMe: () => AsyncStorage.getItem(ME),
+      },
+      API_BASE,
+    );
+    set(next);
     return state;
   })().finally(() => {
     loading = null;
