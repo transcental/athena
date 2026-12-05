@@ -3,7 +3,7 @@
 A photo frame app for a rooted Android 6 digital photo frame (Efercro PF1007L, sold as "Love Is Sharing" and under other names: Allwinner A33, 1280x800, 1 GB RAM).
 
 - **Slideshow** from one Immich shared album, with the local time, a second time zone and the outside temperature in the corner.
-- **Tap the screen** for a dashboard: clocks, room and outside temperature and the calendar from Home Assistant, and stats from a coding-agent box ("software factory").
+- **Tap the screen** for a dashboard: clocks, room and outside temperature, the calendar from Home Assistant merged with the calendars household members share from their phones (through athena-hub, in each person's colour), and stats from a coding-agent box ("software factory").
 - **Night mode** shows a dim clock between 23:00 and 07:00.
 
 It runs as the frame's Home app, so it starts at boot and comes back after a crash.
@@ -39,3 +39,4 @@ Long-press the screen for a diagnostics page.
 - Android 6's trust store lacks current roots, so the app bundles ISRG Root X1/X2 and GTS Root R1–R4 (`app/src/main/res/raw`) next to the platform roots.
 - Dependencies are pinned on purpose: most current Android libraries no longer support API 23.
 - `tools/sethome` exists because `cmd package set-home-activity` only arrived in Android 7.
+- With `hub` set in the config, the frame fetches its settings from athena-hub every 5 minutes (admins change them from the web dashboard) and lays any valid ones over `display` and the `ha` entities in the config. The last copy is kept in the app's storage for boots without network, and the diagnostics page shows where each setting came from.

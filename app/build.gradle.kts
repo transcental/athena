@@ -40,4 +40,8 @@ dependencies {
     // QR codes for pairing (pure Java)
     implementation("com.google.zxing:core:3.5.4")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+
+    testImplementation("junit:junit:4.13.2")
+    // android.jar's org.json is stubs on the JVM; the settings and calendar parsing need the real one
+    testImplementation("org.json:json:20250517")
 }
