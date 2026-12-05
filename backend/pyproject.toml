@@ -1,0 +1,21 @@
+[project]
+name = "athena-hub"
+version = "0.1.0"
+description = "Household backend for the athena photo frame: pairing, photo inbox, calendars, feedback"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi==0.165.2",
+    "uvicorn==0.55.0",
+    "starlette==1.10.0",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "python-multipart==0.0.34",
+    "httpx==0.29.0",
+]
+
+[dependency-groups]
+dev = ["pytest==9.2.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]

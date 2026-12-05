@@ -1,0 +1,223 @@
+import asyncio
+import io
+import json
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+from PIL import Image
+
+from athena_hub import db, immich
+from conftest import bearer, jpeg_bytes, make_token, pair_phone
+
+
+def test_health(client):
+    assert client.get("/healthz").json()["ok"] is True
+
+
+def test_pairing_flow_and_me(client, frame_token):
+    token = pair_phone(client, frame_token)
+    me = client.get("/v1/me", headers=bearer(token)).json()
+    assert me["person"]["name"] == "Sam" and me["deviceName"] == "Pixel 9a"
+
+
+def test_pairing_code_single_use_and_wrong_code(client, frame_token):
+    code = client.post("/v1/frame/pairing-codes", headers=bearer(frame_token)).json()["code"]
+    body = {"code": code, "deviceName": "a", "personName": "a"}
+    assert client.post("/v1/pair", json=body).status_code == 201
+    assert client.post("/v1/pair", json=body).json()["detail"] == "invalid_code"
+    assert client.post("/v1/pair", json=dict(body, code="ZZZZZZZZ")).status_code == 400
+
+
+def test_wrong_guesses_burn_the_live_code(client, frame_token):
+    code = client.post("/v1/frame/pairing-codes", headers=bearer(frame_token)).json()["code"]
+    for _ in range(5):
+        client.post("/v1/pair", json={"code": "WRONG234", "deviceName": "x", "personName": "x"})
+    # The IP limit (10/h) is not hit yet; the code itself is now burnt
+    assert client.post("/v1/pair", json={"code": code, "deviceName": "x", "personName": "x"}).status_code == 400
+
+
+def test_scopes_are_enforced(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    assert client.get("/v1/frame/inbox", headers=bearer(phone)).status_code == 401
+    assert client.get("/v1/agent/feedback", headers=bearer(phone)).status_code == 401
+    assert client.get("/v1/me", headers=bearer(frame_token)).status_code == 401
+    assert client.get("/v1/me").status_code == 401
+
+
+def test_upload_shows_in_inbox_with_sender(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    start = client.get("/v1/frame/inbox?after=-1", headers=bearer(frame_token)).json()["seq"]
+    r = client.post("/v1/photos", content=jpeg_bytes(), headers=bearer(phone) | {"Idempotency-Key": "k1"})
+    assert r.status_code == 201, r.text
+    inbox = client.get(f"/v1/frame/inbox?after={start}", headers=bearer(frame_token)).json()
+    assert [i["sha1"] for i in inbox["items"]] == [r.json()["sha1"]]
+    item = inbox["items"][0]
+    assert item["from"]["name"] == "Sam" and item["source"] == "app"
+    photo = client.get(item["url"], headers=bearer(frame_token))
+    assert photo.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(photo.content)) as im:
+        assert im.size == (1067, 800) and not im.getexif()
+
+
+def test_idempotent_retry_returns_same_photo(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    data = jpeg_bytes()
+    a = client.post("/v1/photos", content=data, headers=bearer(phone) | {"Idempotency-Key": "same"})
+    b = client.post("/v1/photos", content=data, headers=bearer(phone) | {"Idempotency-Key": "same"})
+    assert a.status_code == 201 and b.status_code == 200 and a.json() == b.json()
+
+
+def test_exif_rotation_applied(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    # Orientation 6: stored landscape, shown rotated 90 degrees, so the display copy is portrait
+    r = client.post("/v1/photos", content=jpeg_bytes(orientation=6), headers=bearer(phone))
+    photo = client.get(f"/v1/frame/photos/{r.json()['seq']}.jpg", headers=bearer(frame_token))
+    with Image.open(io.BytesIO(photo.content)) as im:
+        assert im.size[1] > im.size[0]
+
+
+def test_heic_accepted(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    out = io.BytesIO()
+    Image.new("RGB", (1600, 1200), (10, 120, 200)).save(out, "HEIF")
+    r = client.post("/v1/photos", content=out.getvalue(), headers=bearer(phone))
+    assert r.status_code == 201, r.text
+
+
+def test_rejects_non_images_and_oversize(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    assert client.post("/v1/photos", content=b"<svg></svg>" * 10, headers=bearer(phone)).status_code == 415
+    big = b"\xff\xd8\xff" + b"0" * (settings.max_photo_bytes + 10)
+    assert client.post("/v1/photos", content=big, headers=bearer(phone)).status_code == 413
+    assert client.post("/v1/photos", content=b"\xff\xd8\xff\xe0garbage", headers=bearer(phone)).status_code == 422
+
+
+def test_visitor_session_upload_only_and_limited(client, frame_token):
+    code = client.post("/v1/frame/pairing-codes", headers=bearer(frame_token)).json()["code"]
+    session = client.post("/v1/web/session", json={"code": code})
+    assert session.status_code == 201
+    web = session.json()["token"]
+    assert client.get("/v1/me", headers=bearer(web)).status_code == 401
+    r = client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(web))
+    assert r.status_code == 201
+    assert client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()["items"][0]["source"] == "web"
+
+
+def test_receiver_uploads_are_quickshare(client, frame_token, settings):
+    receiver = make_token(settings, "receiver", "pictor")
+    client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(receiver))
+    item = client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()["items"][0]
+    assert item["source"] == "quickshare" and item["from"] is None
+
+
+def test_long_poll_wakes_on_upload(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    start = client.get("/v1/frame/inbox?after=-1", headers=bearer(frame_token)).json()["seq"]
+    result = {}
+
+    def poll():
+        t = time.monotonic()
+        result["body"] = client.get(f"/v1/frame/inbox?after={start}", headers=bearer(frame_token)).json()
+        result["seconds"] = time.monotonic() - t
+
+    th = threading.Thread(target=poll)
+    th.start()
+    time.sleep(0.3)
+    client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(phone))
+    th.join(5)
+    assert len(result["body"]["items"]) == 1 and result["seconds"] < settings.inbox_hold_seconds
+
+
+def test_long_poll_times_out_empty(client, frame_token):
+    body = client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()
+    assert body["items"] == []
+
+
+def test_hide_removes_from_inbox(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    seq = client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(phone)).json()["seq"]
+    assert client.post(f"/v1/frame/photos/{seq}/hide", headers=bearer(frame_token)).status_code == 204
+    assert client.get(f"/v1/frame/photos/{seq}.jpg", headers=bearer(frame_token)).status_code == 404
+
+
+def test_unpair_revokes(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    assert client.delete("/v1/me", headers=bearer(phone)).status_code == 204
+    assert client.get("/v1/me", headers=bearer(phone)).status_code == 401
+
+
+def test_calendar_snapshot_busy_hides_titles(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    now = datetime.now(UTC)
+    snap = {
+        "windowStart": now.isoformat(), "windowEnd": (now + timedelta(days=7)).isoformat(),
+        "calendars": [{"id": "a", "name": "Work", "mode": "busy"}, {"id": "b", "name": "Home", "mode": "titles"}],
+        "events": [
+            {"calendarId": "a", "allDay": False, "start": (now + timedelta(hours=1)).isoformat(), "end": (now + timedelta(hours=2)).isoformat(), "title": "Secret meeting"},
+            {"calendarId": "b", "allDay": False, "start": (now + timedelta(hours=3)).isoformat(), "end": (now + timedelta(hours=4)).isoformat(), "title": "Dinner"},
+        ],
+    }
+    assert client.put("/v1/me/calendar-snapshot", json=snap, headers=bearer(phone)).status_code == 204
+    cal = client.get("/v1/frame/calendar", headers=bearer(frame_token)).json()
+    assert cal["people"][0]["name"] == "Sam"
+    assert sorted(e["title"] or "" for e in cal["events"]) == ["", "Dinner"]
+    assert "Secret meeting" not in json.dumps(cal)
+
+
+def test_calendar_window_limit(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    now = datetime.now(UTC)
+    snap = {"windowStart": now.isoformat(), "windowEnd": (now + timedelta(days=30)).isoformat(), "calendars": [], "events": []}
+    assert client.put("/v1/me/calendar-snapshot", json=snap, headers=bearer(phone)).status_code == 400
+
+
+def test_feedback_reaches_agent_and_ack(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    shot = io.BytesIO()
+    Image.new("RGB", (3000, 2000)).save(shot, "PNG")
+    r = client.post("/v1/feedback", data={"text": "Make the clock bigger", "category": "idea"},
+                    files={"screenshot": ("s.png", shot.getvalue(), "image/png")}, headers=bearer(phone))
+    assert r.status_code == 201, r.text
+    agent = make_token(settings, "agent", "pictor poller")
+    items = client.get("/v1/agent/feedback", headers=bearer(agent)).json()["items"]
+    assert items[0]["text"] == "Make the clock bigger" and items[0]["hasScreenshot"]
+    with Image.open(io.BytesIO(client.get(f"/v1/agent/feedback/{items[0]['id']}/screenshot", headers=bearer(agent)).content)) as im:
+        assert max(im.size) == 2000
+    client.post(f"/v1/agent/feedback/{items[0]['id']}/ack", headers=bearer(agent))
+    assert client.get("/v1/agent/feedback", headers=bearer(agent)).json()["items"] == []
+
+
+def test_immich_worker_uploads_and_adds_to_album(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    client.post("/v1/photos", content=jpeg_bytes((800, 600), taken="2026:11:20 14:05:00"), headers=bearer(phone))
+    calls = []
+
+    def handler(request: httpx.Request):
+        calls.append((request.method, request.url.path, request.headers.get("x-api-key")))
+        if request.url.path == "/api/assets":
+            assert b"2026-11-20T14:05:00" in request.content
+            return httpx.Response(201, json={"id": "asset-1", "status": "created"})
+        return httpx.Response(200, json=[{"id": "asset-1", "success": True}])
+
+    s = type(settings)(**{**settings.__dict__, "immich_url": "https://immich.test", "immich_album_id": "album-1", "immich_upload_key": "k"})
+    path = Path(settings.data_dir) / "hub.db"
+    asyncio.run(immich.upload_pending(s, path, transport=httpx.MockTransport(handler)))
+    assert [c[:2] for c in calls] == [("POST", "/api/assets"), ("PUT", "/api/albums/album-1/assets")]
+    assert all(c[2] == "k" for c in calls)
+    with db.closing(db.connect(path)) as c:
+        row = c.execute("SELECT immich_status, immich_asset_id FROM photos").fetchone()
+    assert tuple(row) == ("uploaded", "asset-1")
+
+
+def test_immich_failure_backs_off(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(phone))
+    s = type(settings)(**{**settings.__dict__, "immich_url": "https://immich.test", "immich_album_id": "a", "immich_upload_key": "k"})
+    path = Path(settings.data_dir) / "hub.db"
+    asyncio.run(immich.upload_pending(s, path, transport=httpx.MockTransport(lambda r: httpx.Response(503))))
+    with db.closing(db.connect(path)) as c:
+        row = c.execute("SELECT immich_status, attempts, last_error, next_attempt_at FROM photos").fetchone()
+    assert row["immich_status"] == "pending" and row["attempts"] == 1 and row["last_error"] == "503" and row["next_attempt_at"]

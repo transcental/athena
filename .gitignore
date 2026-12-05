@@ -9,3 +9,7 @@ config/*.json
 !config/athena.example.json
 tools/sethome/build/
 __pycache__/
+
+# Python
+.venv/
+.pytest_cache/
