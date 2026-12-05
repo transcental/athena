@@ -85,6 +85,8 @@ class HomeActivity : Activity() {
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
         setupGestures()
+        // The diagnostics page scrolls, and a ScrollView keeps taps from reaching the screen's gesture handler
+        findViewById<View>(R.id.diagnosticsText).setOnClickListener { findViewById<View>(R.id.diagnostics).visibility = View.GONE }
         findViewById<View>(R.id.pairButton).setOnClickListener { showPairing() }
         findViewById<View>(R.id.pairNew).setOnClickListener { fetchPairingCode() }
         findViewById<View>(R.id.pairClose).setOnClickListener { hidePairing() }
