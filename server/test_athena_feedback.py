@@ -387,6 +387,29 @@ class PollTest(Base):
         self.assertNotIn("run", self.paseo_cmds())
         self.assertNotIn(["inspect", "closed-1", "--json"], [c["argv"] for c in cmds])
 
+    def test_an_agent_still_initializing_gets_a_message_not_a_second_agent(self):
+        self.hub.add(item(0))
+        self.extra_env["FAKE_PASEO_LS"] = json.dumps([{"id": "starting-1", "status": "initializing"}])
+        self.assertEqual(0, self.run_cli("poll").returncode)
+        self.assertEqual(["send", "--no-wait", "--behavior", "steer", "starting-1"], self.paseo_calls()[-1]["argv"][:5])
+        self.assertNotIn("run", self.paseo_cmds())
+
+    def test_parked_items_are_neither_handed_over_again_nor_saved_twice(self):
+        self.hub.add(item(0))
+        self.assertEqual(0, self.run_cli("poll").returncode)
+        os.makedirs(os.path.join(self.dir, "parked"), exist_ok=True)
+        os.rename(os.path.join(self.inbox, fid(0)), os.path.join(self.dir, "parked", fid(0)))
+        with open(self.claims, "w") as f:
+            f.write(f"{fid(0)}\t{int(time.time()) - 3 * 86400}\n")
+        self.hub.acked.clear()
+        self.hub.add(item(0))  # the hub delivers it again (say an ack was lost)
+        n = len(self.paseo_calls())
+        self.assertEqual(0, self.run_cli("poll").returncode)
+        self.assertEqual(n, len(self.paseo_calls()), "no re-nag for a parked item")
+        self.assertFalse(os.path.isdir(os.path.join(self.inbox, fid(0))), "not saved into inbox/ again")
+        self.assertIn(fid(0), self.hub.acked, "acked again so the hub stops sending it")
+        self.assertEqual(0, self.run_cli("status", fid(0)[:8], "triaged", "Needs Amber: which colour").returncode)
+
     def test_paseo_missing_retries_next_run_without_claiming(self):
         os.remove(os.path.join(self.bin, "paseo"))
         self.hub.add(item(0))
@@ -589,6 +612,18 @@ class ShipCapTest(Base):
         r = self.run_cli("record-ship", fid(0), "deadbeef")
         self.assertEqual(0, r.returncode)
         self.assertIn("over the daily cap", r.stderr)
+
+    def test_the_cap_counts_the_utc_day_whatever_the_local_time_zone(self):
+        now = time.time()
+        today = time.strftime("%Y-%m-%d", time.gmtime(now))
+        yesterday = time.strftime("%Y-%m-%d", time.gmtime(now - 86400))
+        with open(self.ships, "w") as f:
+            f.write(f"{yesterday}T23:59:59Z\t{fid(1)}\taaaaaaa\n" * 4)
+            f.write(f"{today}T00:00:00Z\t{fid(1)}\tbbbbbbb\n" * 4)
+        for tz in ("Pacific/Kiritimati", "Pacific/Pago_Pago", "UTC"):  # UTC+14 and UTC-11: local dates differ
+            r = self.run_cli("can-ship", TZ=tz)
+            self.assertEqual(0, r.returncode, r.stderr)
+            self.assertIn("4 of 5", r.stdout)
 
     def test_the_same_ship_is_recorded_once(self):
         self.assertEqual(0, self.run_cli("record-ship", fid(0), "ABCDEF1").returncode)

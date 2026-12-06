@@ -11,7 +11,7 @@ poll (systemd user timer athena-feedback.timer, every 5 min):
   - One run at a time (flock on <dir>/.poll.lock); a run that finds the lock held exits 0.
   - GET /v1/agent/feedback; each new item is written to <dir>/inbox/<id>/item.json (and screenshot.jpg when it has one)
     through a temp folder and a rename, and only then acked. A crash or failed ack between the two re-delivers the item,
-    which is acked again without a second folder; an id already in inbox/ or done/ is never saved twice.
+    which is acked again without a second folder; an id already in inbox/, parked/ or done/ is never saved twice.
   - Items in inbox/ not yet handed over (claims.tsv: id TAB epoch), or handed over more than 24 h ago and still there, go
     to the open feedback agent (Paseo label role=athena-feedback) with `paseo send --behavior steer`, or a new agent is
     started with `paseo run`. If Paseo can't be asked, nothing is claimed and the next run tries again (never a second
@@ -135,6 +135,9 @@ class Settings:
         self.runbook = pick(None, "runbook")
         self.inbox = os.path.join(self.dir, "inbox")
         self.done = os.path.join(self.dir, "done")
+        # Items the agent left for Amber (branch only, "Needs Amber"): kept out of inbox/ so the 24 h re-nag doesn't
+        # hand them over (and alert her) again every day
+        self.parked = os.path.join(self.dir, "parked")
         self.stop = os.path.join(self.dir, "STOP")
         self.claims = os.path.join(self.dir, "claims.tsv")
         self.ships = os.path.join(self.dir, "ships.tsv")
@@ -172,9 +175,9 @@ def append_private(path, line):
 
 
 def item_names(s):
-    """Ids of the item folders in inbox/ and done/."""
+    """Ids of the item folders in inbox/, parked/ and done/."""
     names = set()
-    for d in (s.inbox, s.done):
+    for d in (s.inbox, s.parked, s.done):
         try:
             names.update(n for n in os.listdir(d) if ID_RE.fullmatch(n) and os.path.isdir(os.path.join(d, n)))
         except OSError:
@@ -183,14 +186,14 @@ def item_names(s):
 
 
 def resolve_id(s, arg):
-    """A full id, or a prefix (with or without "fb_") of exactly one item folder in inbox/ or done/."""
+    """A full id, or a prefix (with or without "fb_") of exactly one item folder in inbox/, parked/ or done/."""
     if ID_RE.fullmatch(arg):
         return arg  # the folder may already be gone; the hub decides whether it knows the id
     if not re.fullmatch(r"[a-z0-9_]{4,}", arg):
         raise Usage("give a feedback id (fb_...) or a unique prefix of one (at least 4 characters)")
     matches = sorted(n for n in item_names(s) if n.startswith(arg) or n.startswith("fb_" + arg))
     if not matches:
-        raise Usage(f"no item in {s.inbox} or {s.done} starts with {arg!r}")
+        raise Usage(f"no item in {s.inbox}, {s.parked} or {s.done} starts with {arg!r}")
     if len(matches) > 1:
         raise Usage(f"{arg!r} matches {len(matches)} items: give more of the id")
     return matches[0]
@@ -282,7 +285,7 @@ class Hub:
 def save_item(hub, item, s):
     """Writes a new item to inbox/<id>/ through a temp folder and a rename. True if written, False if already saved."""
     fid = item["id"]
-    if os.path.isdir(os.path.join(s.inbox, fid)) or os.path.isdir(os.path.join(s.done, fid)):
+    if any(os.path.isdir(os.path.join(d, fid)) for d in (s.inbox, s.parked, s.done)):
         return False
     tmp = os.path.join(s.inbox, f".{fid}.tmp")
     shutil.rmtree(tmp, ignore_errors=True)  # left by a run that crashed mid-save
@@ -478,6 +481,7 @@ def cmd_poll(argv):
     try:
         private_dir(s.inbox)
         private_dir(s.done)
+        private_dir(s.parked)
         hub = Hub(s.hub_url, s.token_file)
         new, ok = pull(hub, s)
         if new:
@@ -502,7 +506,7 @@ def cmd_poll(argv):
 
 def cmd_status(argv):
     p = argparse.ArgumentParser(prog="athena_feedback.py status", description="Set the status the sender sees for one item.")
-    p.add_argument("id", help="feedback id (fb_...) or a unique prefix of an item in inbox/ or done/")
+    p.add_argument("id", help="feedback id (fb_...) or a unique prefix of an item in inbox/, parked/ or done/")
     p.add_argument("status", choices=STATUSES)
     p.add_argument("note", help=f"one short neutral line shown to the sender, at most {MAX_NOTE} characters")
     a = p.parse_args(argv)
