@@ -376,6 +376,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         c.execute("INSERT INTO frame_events (seq, frame_client_id, type, name, at) VALUES (?,?,?,?,?)",
                   (next_seq(c), frame_id, kind, name, auth.iso(auth.now())))
 
+    pending_alerts: set[asyncio.Task] = set()
+
+    def notify_later(title: str, message: str) -> None:
+        """Sends a Signal alert in the background so the request that caused it doesn't wait on Signal."""
+        task = asyncio.create_task(alert(settings, title, message))
+        pending_alerts.add(task)
+        task.add_done_callback(pending_alerts.discard)
+
     async def wake_frames() -> None:
         async with inbox_cond:
             inbox_cond.notify_all()
@@ -438,7 +446,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 record_failure(request)
                 raise
         await wake_frames()
-        await alert(settings, "athena: new phone paired",
+        notify_later("athena: new phone paired",
                     f"New {body.platform or 'phone'} client {client_id} paired. Revoke: python -m athena_hub.admin revoke {client_id}")
         return {"token": token, "clientId": client_id, "person": person, "isAdmin": person_id in settings.admin_persons}
 
@@ -458,7 +466,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 record_failure(request)
                 raise
         await wake_frames()
-        await alert(settings, "athena: visitor upload session", "Someone opened the visitor upload page with the frame's code.")
+        notify_later("athena: visitor upload session", "Someone opened the visitor upload page with the frame's code.")
         return {"token": token, "expiresAt": expires}
 
     # ---- Browsers -------------------------------------------------------------------
@@ -482,7 +490,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise
         await wake_frames()
         set_session(response, session)
-        await alert(settings, "athena: new browser paired",
+        notify_later("athena: new browser paired",
                     f"New browser client {client_id} paired. Revoke: python -m athena_hub.admin revoke {client_id}")
         return {"clientId": client_id, "person": person, "isAdmin": person_id in settings.admin_persons}
 
