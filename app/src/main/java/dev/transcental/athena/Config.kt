@@ -32,6 +32,8 @@ data class Config(
     val nightEnd: LocalTime,
     val dashboardSeconds: Int,
     val mixAimor: Boolean,
+    /** Send the AiMOR app's photos to the hub (every 30 min), so admins can add them to Immich; see [AimorSync]. */
+    val shareAimor: Boolean,
     /** When the small calendar card shows on the photo screen; see [CalendarTimes]. */
     val calendarTimes: String,
     /** Also show the night clock whenever the room is dark (needs a working light sensor). */
@@ -77,6 +79,7 @@ data class Config(
                 nightEnd = LocalTime.parse(display.optString("nightEnd", "07:00")),
                 dashboardSeconds = display.optInt("dashboardSeconds", 60).coerceIn(10, 600),
                 mixAimor = display.optBoolean("mixAimor", false),
+                shareAimor = display.optBoolean("shareAimor", true),
                 calendarTimes = display.optString("calendarTimes", CalendarTimes.DEFAULT)
                     .takeIf { CalendarTimes.parse(it) != null } ?: CalendarTimes.DEFAULT,
                 autoNight = display.optBoolean("autoNight", true),

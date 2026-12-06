@@ -59,6 +59,8 @@ class HomeActivity : Activity() {
     private val factory = Factory()
     private lateinit var inbox: Inbox
     private lateinit var hub: Hub
+    /** Runs on the photo thread only. */
+    private val aimorSync = AimorSync()
 
     /** SHA-1s of photos already shown straight from Quick Share, so the album copy isn't pushed to the front again. */
     private val sharedShown = HashSet<String>()
@@ -89,6 +91,7 @@ class HomeActivity : Activity() {
     private var lastFactory = 0L
     private var lastSettings = 0L
     private var lastHubCalendar = 0L
+    private var lastAimor = 0L
 
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.UK)
     private val shortDate = DateTimeFormatter.ofPattern("EEE d MMM", Locale.UK)
@@ -205,7 +208,19 @@ class HomeActivity : Activity() {
     }
 
     private fun photoTick() {
-        if (!clockValid() || !config.hasImmich) return
+        if (!clockValid()) return
+        albumTick()
+        // After the album, so a slow AiMOR upload never holds up new photos
+        val c = config
+        val now = SystemClock.elapsedRealtime()
+        if (c.hasHub && c.shareAimor && due(lastAimor, 1800, now) && aimorSync.available()) {
+            aimorSync.sync(c)
+            lastAimor = now
+        }
+    }
+
+    private fun albumTick() {
+        if (!config.hasImmich) return
         val now = SystemClock.elapsedRealtime()
         // The album check is one small request, so new photos show up within a couple of minutes
         if (due(lastPhotos, 120, now)) {
@@ -266,7 +281,7 @@ class HomeActivity : Activity() {
     /** The Immich album, plus photos sent through AiMOR's phone app when mixAimor is on. */
     private fun allPhotos(): List<Immich.Photo> {
         if (!config.mixAimor) return immich.photos
-        val aimor = File("/sdcard/aimor/image").listFiles { f -> f.name.endsWith(".jpg", true) || f.name.endsWith(".png", true) }
+        val aimor = File(AimorSync.FOLDER).listFiles { f -> f.name.endsWith(".jpg", true) || f.name.endsWith(".png", true) }
             ?.map { Immich.Photo("aimor:" + it.name, it) } ?: emptyList()
         return immich.photos + aimor
     }
@@ -930,6 +945,7 @@ class HomeActivity : Activity() {
             "factory: ${factory.stats?.let { "ok ${ago(it.fetchedAt)}" } ?: "no data"}, error: ${factory.lastError ?: "none"}",
             "hub inbox: ${if (c.hasHub) (if (inbox.connected) "connected" else "not connected") else "not set up"}, error: ${inbox.lastError ?: "none"}",
             "hub calendar: ${if (c.hasHub) "last sync ${ago(hub.calendarSync)}, ${hub.events.size} events from ${hub.calendarPeople} people" else "not set up"}, error: ${hub.calendarError ?: "none"}",
+            "aimor to hub: ${aimorDiagnostics(c)}, error: ${aimorSync.lastError ?: "none"}",
             "light sensor: ${lightDiagnostics()}",
             "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
             "",
@@ -937,6 +953,13 @@ class HomeActivity : Activity() {
         )
         text(R.id.diagnosticsText, lines.joinToString("\n"))
         findViewById<View>(R.id.diagnostics).visibility = View.VISIBLE
+    }
+
+    private fun aimorDiagnostics(c: Config): String = when {
+        !c.hasHub -> "hub not set up"
+        !c.shareAimor -> "off (display.shareAimor)"
+        !aimorSync.available() -> "no ${aimorSync.folder.path}"
+        else -> "last sync ${ago(aimorSync.lastSync)}, ${aimorSync.count} photos, ${aimorSync.uploaded} uploaded since start, ${aimorSync.waiting} waiting"
     }
 
     private fun lightDiagnostics(): String {
