@@ -10,7 +10,7 @@ const BUILD = Number(process.env.ATHENA_BUILD_NUMBER ?? '1');
 // Placeholders: register the App Group and keychain group in the Apple developer account before building
 // for a device (see README). The share extension derives the App Group as `group.<app bundle id>`,
 // so change both together.
-const BUNDLE_ID = process.env.ATHENA_BUNDLE_ID ?? 'dev.transcental.athena.companion';
+const BUNDLE_ID = process.env.ATHENA_BUNDLE_ID ?? 'dev.transcental.athena';
 const APP_GROUP = `group.${BUNDLE_ID}`;
 const KEYCHAIN_GROUP = `${BUNDLE_ID}.shared`;
 

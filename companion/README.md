@@ -74,13 +74,13 @@ Nothing secret is in the repo. The build reads:
 | `EXPO_PUBLIC_ATHENA_API` | The hub's URL, e.g. `https://athena.example.com`. Fixed at build time; the app never takes a server URL from a QR code or link. A build without it shows "This build has no server". |
 | `APPLE_TEAM_ID` | Apple team ID, for signing and the keychain group name. |
 | `ATHENA_BUILD_NUMBER` | Build number (`CFBundleVersion` / `versionCode`). CI uses the run number. |
-| `ATHENA_BUNDLE_ID` | Optional. Defaults to `dev.transcental.athena.companion` (also the Android package). |
+| `ATHENA_BUNDLE_ID` | Optional. Defaults to `dev.transcental.athena` (also the Android package). The frame's own app uses the same Android package; that's fine because they never share a device and only the companion goes to Play. |
 
 Identifiers derived from the bundle ID (placeholders until registered with Apple):
 
-- App Group: `group.dev.transcental.athena.companion`
-- Keychain group: `$(AppIdentifierPrefix)dev.transcental.athena.companion.shared`
-- Share extension: `dev.transcental.athena.companion.ShareExtension`
+- App Group: `group.dev.transcental.athena`
+- Keychain group: `$(AppIdentifierPrefix)dev.transcental.athena.shared`
+- Share extension: `dev.transcental.athena.ShareExtension`
 
 The extension works out the App Group as `group.<app bundle id>`. If you ever use a group that doesn't follow
 that pattern, add an `AthenaAppGroup` string to `targets/share/Info.plist`.
@@ -152,8 +152,8 @@ Keep it (and its passwords) in the password manager; Play App Signing holds the 
 
 **Apple**
 
-1. Register the App IDs `dev.transcental.athena.companion` and `dev.transcental.athena.companion.ShareExtension`.
-   Turn on **App Groups** for both and add `group.dev.transcental.athena.companion`. Keychain sharing needs no
+1. Register the App IDs `dev.transcental.athena` and `dev.transcental.athena.ShareExtension`.
+   Turn on **App Groups** for both and add `group.dev.transcental.athena`. Keychain sharing needs no
    registration (it's within the team).
 2. Create the app in App Store Connect with the first bundle ID.
 3. Create an App Store Connect API key (Users and Access → Integrations). Automatic signing in CI creates a
@@ -164,7 +164,7 @@ Keep it (and its passwords) in the password manager; Play App Signing holds the 
 
 **Google Play**
 
-1. Create the app with package `dev.transcental.athena.companion` and turn on Play App Signing.
+1. Create the app with package `dev.transcental.athena` and turn on Play App Signing.
 2. Upload the first AAB by hand to the internal testing track. CI doesn't publish real builds, so build it locally
    with the upload key:
 

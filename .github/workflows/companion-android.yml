@@ -142,7 +142,7 @@ jobs:
         if: steps.play.outputs.upload == 'true' && steps.mode.outputs.release == 'true'
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
-          packageName: dev.transcental.athena.companion
+          packageName: dev.transcental.athena
           releaseFiles: companion/android/app/build/outputs/bundle/release/*.aab
           track: internal
           # Play takes only drafts until the first release has been rolled out by hand in Play Console; then set
