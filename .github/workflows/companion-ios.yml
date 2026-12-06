@@ -77,7 +77,10 @@ jobs:
       - name: Prebuild
         env:
           EXPO_PUBLIC_ATHENA_API: ${{ steps.mode.outputs.release == 'true' && secrets.ATHENA_API_URL || 'https://athena.example.com' }}
-        run: npx expo prebuild --platform ios
+        run: |
+          npx expo prebuild --platform ios
+          # Must equal the runtime version companion-ota.yml publishes for, or updates never reach this build
+          echo "runtime version: $(npx expo-updates runtimeversion:resolve --platform ios)"
 
       - name: Simulator build (unsigned)
         if: steps.mode.outputs.release != 'true'
