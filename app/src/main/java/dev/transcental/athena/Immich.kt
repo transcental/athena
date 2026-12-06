@@ -101,8 +101,8 @@ class Immich(private val dir: File) {
      * Looks up where photos were taken, a batch per sync so a big album doesn't hold up the slideshow.
      * Photos that just arrived go first and ones that failed before go last. A network error or a slow
      * server ends the batch (retried next sync). A photo without a place, one the server says is gone or
-     * unreadable (4xx other than auth, timeouts or rate limits), or one that failed [MAX_PLACE_FAILURES]
-     * times is remembered as "".
+     * unreadable (4xx other than auth, timeouts or rate limits), or one whose lookup failed on the
+     * server's side [MAX_PLACE_FAILURES] times is remembered as "".
      */
     private fun fillPlaces(config: Config) {
         val missing = photos.filter { it.id !in places }
@@ -131,7 +131,8 @@ class Immich(private val dir: File) {
             } catch (e: Exception) {
                 Log.w(TAG, "place for ${photo.id} failed", e)
                 val failures = (placeFailures[photo.id] ?: 0) + 1
-                if (failures >= MAX_PLACE_FAILURES) {
+                // Only the server's own errors give up on a photo; network trouble just moves it back
+                if (failures >= MAX_PLACE_FAILURES && e !is java.io.IOException) {
                     places[photo.id] = ""
                     placeFailures.remove(photo.id)
                     changed = true
