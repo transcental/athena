@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from athena_hub import db, images, immich
 from athena_hub.app import create_app
-from conftest import bearer, jpeg_bytes, make_token, pair_phone
+from conftest import bearer, jpeg_bytes, make_token, pair_phone, photos_in
 
 
 def test_health(client):
@@ -133,7 +133,7 @@ def test_concurrent_uploads_from_one_client_wait_their_turn(client, frame_token,
                          jpeg_bytes((800, 600)))
     assert a.status_code == 201 and b.status_code == 201, (a.text, b.text)
     assert a.json()["id"] != b.json()["id"]
-    assert len(client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()["items"]) == 2
+    assert len(photos_in(client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()["items"])) == 2
     # Turns are dropped once nobody holds or waits for them
     assert client.app.state.upload_turns == {}
 
@@ -205,7 +205,7 @@ def test_visitor_session_upload_only_and_limited(client, frame_token):
     assert client.get("/v1/me", headers=bearer(web)).status_code == 401
     r = client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(web))
     assert r.status_code == 201
-    assert client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()["items"][0]["source"] == "web"
+    assert photos_in(client.get("/v1/frame/inbox?after=0", headers=bearer(frame_token)).json()["items"])[0]["source"] == "web"
 
 
 def test_receiver_uploads_are_quickshare(client, frame_token, settings):
@@ -453,3 +453,25 @@ def test_signal_alert_shape(settings):
     s = type(settings)(**{**settings.__dict__, "signal_url": "https://signal.test", "signal_token": "t", "signal_from": "+1", "signal_to": "+2"})
     asyncio.run(alert(s, "Title", "Body", transport=httpx.MockTransport(handler)))
     assert seen == {"auth": "Bearer t", "path": "/v2/send", "body": {"message": "Title\nBody", "recipients": ["+2"], "number": "+1"}}
+
+
+def test_joining_with_the_code_tells_the_frame(client, frame_token, settings):
+    start = client.get("/v1/frame/inbox?after=-1", headers=bearer(frame_token)).json()["seq"]
+    pair_phone(client, frame_token, person="Sam")
+    code = client.post("/v1/frame/pairing-codes", headers=bearer(frame_token)).json()["code"]
+    client.post("/v1/web/session", json={"code": code})
+    items = client.get(f"/v1/frame/inbox?after={start}", headers=bearer(frame_token)).json()["items"]
+    assert [(i["type"], i.get("name")) for i in items] == [("joined", "Sam"), ("visitor", None)]
+    # Another frame doesn't see this frame's events
+    other = make_token(settings, "frame", "other frame")
+    assert client.get(f"/v1/frame/inbox?after={start}", headers=bearer(other)).json()["items"] == []
+
+
+def test_events_and_photos_share_one_ordered_inbox(client, frame_token):
+    phone = pair_phone(client, frame_token)
+    start = client.get("/v1/frame/inbox?after=-1", headers=bearer(frame_token)).json()["seq"]
+    client.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(phone))
+    pair_phone(client, frame_token, person="Jo")
+    items = client.get(f"/v1/frame/inbox?after={start}", headers=bearer(frame_token)).json()["items"]
+    assert [i["type"] for i in items] == ["photo", "joined"]
+    assert items[0]["seq"] < items[1]["seq"]

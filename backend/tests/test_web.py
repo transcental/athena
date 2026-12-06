@@ -478,7 +478,7 @@ def test_me_photos_thumbs_and_hide(hub, frame, admin_session):
     assert hub.post(f"/v1/me/photos/{pid}/hide").status_code == 403  # CSRF header missing
     assert hub.post(f"/v1/me/photos/{pid}/hide", headers=X).status_code == 204
     assert hub.get("/v1/me/photos", headers=bearer(sam)).json()["items"][0]["hidden"] is True
-    assert hub.get("/v1/frame/inbox?after=0", headers=bearer(frame)).json()["items"] == []
+    assert [i for i in hub.get("/v1/frame/inbox?after=0", headers=bearer(frame)).json()["items"] if i["type"] == "photo"] == []
 
 
 def test_owner_hides_own_photo_from_another_device(hub, frame):

@@ -127,6 +127,7 @@ def cleanup(settings, db_path: Path) -> None:
                 Path(row["screenshot_path"]).unlink(missing_ok=True)
             conn.execute("UPDATE feedback SET text=NULL, screenshot_path=NULL WHERE id=?", (row["id"],))
         conn.execute("DELETE FROM calendars WHERE last_synced_at < ?", (iso(now() - timedelta(days=7)),))
+        conn.execute("DELETE FROM frame_events WHERE at < ?", (iso(now() - timedelta(days=1)),))
         conn.execute("DELETE FROM sessions WHERE expires_at < ? OR revoked_at < ?", (iso(now()), iso(now() - timedelta(days=1))))
         conn.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?", (iso(now()),))
         cutoff = iso(now() - timedelta(hours=24))

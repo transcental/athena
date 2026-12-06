@@ -73,6 +73,14 @@ MIGRATIONS = [
     UPDATE clients SET scopes = '["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read"]' WHERE kind = 'frame';
     UPDATE clients SET scopes = '["feedback:read", "feedback:ack", "feedback:status"]' WHERE kind = 'agent';
     """,
+    # Things the frame should react to straight away besides photos, e.g. someone joining with its code.
+    # They share the inbox sequence with photos.
+    """
+    CREATE TABLE frame_events (
+        id INTEGER PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, frame_client_id TEXT NOT NULL,
+        type TEXT NOT NULL, name TEXT, at TEXT NOT NULL
+    );
+    """,
 ]
 
 

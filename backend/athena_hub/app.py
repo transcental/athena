@@ -365,6 +365,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if len(failures_by_ip) > 10_000:
             failures_by_ip.clear()
 
+    def latest_seq(c) -> int:
+        return c.execute("SELECT max(coalesce((SELECT max(seq) FROM photos), 0), coalesce((SELECT max(seq) FROM frame_events), 0))").fetchone()[0]
+
+    def next_seq(c) -> int:
+        # Milliseconds since the epoch, so it keeps increasing across restarts; shared by photos and frame events
+        return max(int(time.time() * 1000), latest_seq(c) + 1)
+
+    def frame_event(c, frame_id: str, kind: str, name: str | None = None) -> None:
+        c.execute("INSERT INTO frame_events (seq, frame_client_id, type, name, at) VALUES (?,?,?,?,?)",
+                  (next_seq(c), frame_id, kind, name, auth.iso(auth.now())))
+
+    async def wake_frames() -> None:
+        async with inbox_cond:
+            inbox_cond.notify_all()
+
     def redeem_code(c, code: str) -> str:
         """Uses up a pairing code (once, for either flow) and returns the frame that issued it. Failures all look the same."""
         h = auth.sha256(auth.normalise_code(code))
@@ -418,9 +433,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                                           clean_name(body.appVersion, 20))
                     auth.audit(c, frame_id, "pair", client_id)
                     person = person_of(c, person_id)
+                    frame_event(c, frame_id, "joined", person["name"])
             except HTTPException:
                 record_failure(request)
                 raise
+        await wake_frames()
         await alert(settings, "athena: new phone paired",
                     f"New {body.platform or 'phone'} client {client_id} paired. Revoke: python -m athena_hub.admin revoke {client_id}")
         return {"token": token, "clientId": client_id, "person": person, "isAdmin": person_id in settings.admin_persons}
@@ -436,9 +453,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     c.execute("UPDATE clients SET issued_by = ? WHERE id = ?", (frame_id, client_id))
                     auth.audit(c, frame_id, "web_session", client_id)
                     expires = c.execute("SELECT expires_at FROM clients WHERE id = ?", (client_id,)).fetchone()[0]
+                    frame_event(c, frame_id, "visitor")
             except HTTPException:
                 record_failure(request)
                 raise
+        await wake_frames()
         await alert(settings, "athena: visitor upload session", "Someone opened the visitor upload page with the frame's code.")
         return {"token": token, "expiresAt": expires}
 
@@ -457,9 +476,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     session = auth.create_session(c, client_id)
                     auth.audit(c, frame_id, "web_pair", client_id)
                     person = person_of(c, person_id)
+                    frame_event(c, frame_id, "joined", person["name"])
             except HTTPException:
                 record_failure(request)
                 raise
+        await wake_frames()
         set_session(response, session)
         await alert(settings, "athena: new browser paired",
                     f"New browser client {client_id} paired. Revoke: python -m athena_hub.admin revoke {client_id}")
@@ -670,8 +691,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 tmp.rename(original)
                 async with inbox_cond:
                     with db.closing(conn()) as c, db.transaction(c):
-                        last = c.execute("SELECT coalesce(max(seq), 0) FROM photos").fetchone()[0]
-                        seq = max(int(time.time() * 1000), last + 1)
+                        seq = next_seq(c)
                         display = dirs["display"] / f"{seq}.jpg"
                         display.write_bytes(jpeg)
                         c.execute("INSERT INTO photos (id, seq, sha1, client_id, person_id, source, mime, bytes, received_at, taken_at,"
@@ -823,17 +843,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c:
             return JSONResponse(frame_settings(c), headers={"Cache-Control": "no-store"})
 
-    def inbox_items(c, after: int):
+    def inbox_items(c, after: int, frame_id: str):
         rows = c.execute("SELECT p.seq, p.sha1, p.source, p.received_at, pe.name, pe.colour FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
                          " WHERE p.seq > ? AND p.hidden_at IS NULL AND p.display_path IS NOT NULL ORDER BY p.seq LIMIT 50", (after,)).fetchall()
-        return [{"seq": r["seq"], "type": "photo", "sha1": r["sha1"], "url": f"/v1/frame/photos/{r['seq']}.jpg", "source": r["source"],
-                 "from": {"name": r["name"], "colour": r["colour"]} if r["name"] else None,
-                 "ageS": int((auth.now() - datetime.fromisoformat(r["received_at"])).total_seconds())} for r in rows]
+        items = [{"seq": r["seq"], "type": "photo", "sha1": r["sha1"], "url": f"/v1/frame/photos/{r['seq']}.jpg", "source": r["source"],
+                  "from": {"name": r["name"], "colour": r["colour"]} if r["name"] else None,
+                  "ageS": int((auth.now() - datetime.fromisoformat(r["received_at"])).total_seconds())} for r in rows]
+        # Events only go to the frame whose code was used
+        events = c.execute("SELECT seq, type, name, at FROM frame_events WHERE seq > ? AND frame_client_id = ? ORDER BY seq LIMIT 50",
+                           (after, frame_id)).fetchall()
+        items += [{"seq": e["seq"], "type": e["type"], "name": e["name"],
+                   "ageS": int((auth.now() - datetime.fromisoformat(e["at"])).total_seconds())} for e in events]
+        return sorted(items, key=lambda i: i["seq"])[:50]
 
     @app.get("/v1/frame/inbox")
     async def frame_inbox(after: int = -1, client=Depends(require("inbox:read"))):
         with db.closing(conn()) as c:
-            latest = c.execute("SELECT coalesce(max(seq), 0) FROM photos").fetchone()[0]
+            latest = latest_seq(c)
         if after < 0:
             return {"seq": latest, "items": []}
         # One long-poll per frame: a new request ends the previous one
@@ -846,8 +872,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             while True:
                 with db.closing(conn()) as c:
-                    items = inbox_items(c, after)
-                    latest = c.execute("SELECT coalesce(max(seq), 0) FROM photos").fetchone()[0]
+                    items = inbox_items(c, after, client["id"])
+                    latest = latest_seq(c)
                 if items or mine.is_set() or stop.is_set() or time.monotonic() >= deadline:
                     # A full page means there is more: resume from its last item, not the latest
                     seq = items[-1]["seq"] if len(items) == 50 else max([latest] + [i["seq"] for i in items])

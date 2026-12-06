@@ -12,7 +12,12 @@ import java.io.File
  * and the frame downloads the hub's screen-sized copy, so the photo shows within a second or
  * two. The original reaches the Immich album separately.
  */
-class Inbox(dir: File, private val onPhoto: (file: File, sha1: String, from: String?) -> Unit) {
+class Inbox(
+    dir: File,
+    private val onPhoto: (file: File, sha1: String, from: String?) -> Unit,
+    /** Someone used this frame's code: "joined" (with their name) or "visitor". */
+    private val onEvent: (type: String, name: String?) -> Unit,
+) {
     private val inbox = File(dir, "inbox").apply { mkdirs() }
 
     @Volatile var lastError: String? = null; private set
@@ -43,6 +48,11 @@ class Inbox(dir: File, private val onPhoto: (file: File, sha1: String, from: Str
                 if (after >= 0 && items != null) {
                     for (i in 0 until items.length()) {
                         val item = items.getJSONObject(i)
+                        val type = item.optString("type", "photo")
+                        if (type != "photo") {
+                            onEvent(type, item.optString("name").takeIf { it.isNotEmpty() && it != "null" })
+                            continue
+                        }
                         val sha1 = item.getString("sha1")
                         val file = File(inbox, "$sha1.jpg")
                         if (!file.exists()) download(client, c, item.getString("url"), file)

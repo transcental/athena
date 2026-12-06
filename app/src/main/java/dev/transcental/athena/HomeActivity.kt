@@ -86,7 +86,7 @@ class HomeActivity : Activity() {
         Http.init(this)
         configFile = File(filesDir, "config.json")
         immich = Immich(filesDir)
-        inbox = Inbox(filesDir) { file, sha1, from -> main.post { showShared(file, sha1, from) } }
+        inbox = Inbox(filesDir, { file, sha1, from -> main.post { showShared(file, sha1, from) } }, { type, name -> main.post { codeUsed(type, name) } })
         hub = Hub(filesDir)
         reloadConfig()
 
@@ -402,6 +402,33 @@ class HomeActivity : Activity() {
                     main.removeCallbacks(hidePairingRunnable)
                     main.postDelayed(hidePairingRunnable, code.expiresAt - System.currentTimeMillis())
                 }.onFailure { text(R.id.pairNote, it.message ?: "Couldn't get a code") }
+            }
+        }
+    }
+
+    /** The code on screen was just used: say who, and take the code away since it no longer works. */
+    private fun codeUsed(type: String, name: String?) {
+        val message = when (type) {
+            "joined" -> "${name ?: "Someone"} joined the household"
+            "visitor" -> "A visitor can send photos now"
+            else -> return
+        }
+        val panel = findViewById<View>(R.id.pairing)
+        if (panel.visibility == View.VISIBLE) {
+            findViewById<ImageView>(R.id.pairQr).setImageDrawable(null)
+            text(R.id.pairCode, "")
+            text(R.id.pairNote, message)
+            main.removeCallbacks(hidePairingRunnable)
+            main.postDelayed(hidePairingRunnable, 4_000)
+        } else {
+            findViewById<TextView>(R.id.shared).apply {
+                text = message
+                animate().cancel()
+                visibility = View.VISIBLE
+                alpha = 0f
+                animate().alpha(1f).setStartDelay(0).setDuration(400).withEndAction {
+                    animate().alpha(0f).setStartDelay(6_000).setDuration(800).withEndAction { visibility = View.GONE }.start()
+                }.start()
             }
         }
     }

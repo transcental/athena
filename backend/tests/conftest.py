@@ -40,6 +40,11 @@ def pair_phone(client, frame_token, person="Sam", device="Pixel 9a"):
     return r.json()["token"]
 
 
+def photos_in(items: list) -> list:
+    """Inbox items that are photos (the inbox also carries events such as someone joining)."""
+    return [i for i in items if i["type"] == "photo"]
+
+
 def bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
