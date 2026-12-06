@@ -1,0 +1,43 @@
+# Submits the newest iOS build to the external TestFlight group when a CI run couldn't: App Store Connect accepts
+# only one build per version in Beta App Review, so a build uploaded while another is waiting stays unsubmitted
+# until this runs. Nothing is built here; it only calls the App Store Connect API.
+name: testflight-catchup
+
+on:
+  schedule:
+    - cron: '41 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-catchup
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    if: github.repository == 'transcental/athena'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Submit the newest build
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          BUILD_NUMBER: latest
+        run: |
+          if [ -z "$ASC_KEY_P8" ]; then echo "::notice::App Store Connect secrets missing, nothing to do."; exit 0; fi
+          node scripts/testflight-distribute.mjs

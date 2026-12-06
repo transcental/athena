@@ -4,9 +4,10 @@
 // After the first build of a version is approved, later builds of the same version are normally approved
 // within minutes, so keep the version (package.json) unchanged for routine updates.
 //
-// Env: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 (the .p8 contents), BUILD_NUMBER (CFBundleVersion),
-// BUNDLE_ID (default dev.transcental.athena), TESTFLIGHT_GROUP (default Household), WHATS_NEW (optional).
-// Safe to re-run for the same build.
+// Env: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 (the .p8 contents), BUILD_NUMBER (CFBundleVersion, or `latest`
+// for the newest processed build: the scheduled catch-up in testflight-catchup.yml), BUNDLE_ID (default
+// dev.transcental.athena), TESTFLIGHT_GROUP (default Household), WHATS_NEW (optional). Safe to re-run for the
+// same build.
 import { sign } from 'node:crypto';
 
 const env = (name, fallback) => {
@@ -62,7 +63,15 @@ if (!group) throw new Error(`no external TestFlight group named ${GROUP}`);
 // The upload returns before App Store Connect has even listed the build
 let build;
 const deadline = Date.now() + PROCESSING_TIMEOUT_MS;
-for (;;) {
+if (BUILD_NUMBER === 'latest') {
+  const newest = await must('GET', `/v1/builds?filter[app]=${app.id}&filter[preReleaseVersion.platform]=IOS&filter[processingState]=VALID&filter[expired]=false&sort=-uploadedDate&limit=1`);
+  build = newest.data[0];
+  if (!build) {
+    console.log('no processed, unexpired build');
+    process.exit(0);
+  }
+}
+while (BUILD_NUMBER !== 'latest') {
   const found = await must('GET', `/v1/builds?filter[app]=${app.id}&filter[version]=${encodeURIComponent(BUILD_NUMBER)}&filter[preReleaseVersion.platform]=IOS&limit=1`);
   build = found.data[0];
   const state = build?.attributes.processingState ?? 'NOT_LISTED_YET';
@@ -72,7 +81,7 @@ for (;;) {
   console.log(`build ${BUILD_NUMBER}: ${state}, waiting`);
   await sleep(30_000);
 }
-console.log(`build ${BUILD_NUMBER} (${build.id}) processed`);
+console.log(`build ${build.attributes.version} (${build.id}) processed`);
 
 // Normally answered by ITSAppUsesNonExemptEncryption in the app config; without it the build can't be tested
 if (build.attributes.usesNonExemptEncryption == null) {
@@ -95,9 +104,9 @@ console.log(`added to ${GROUP}`);
 const detail = await must('GET', `/v1/builds/${build.id}/buildBetaDetail`);
 if (detail.data.attributes.externalBuildState === 'READY_FOR_BETA_SUBMISSION') {
   const sub = await api('POST', '/v1/betaAppReviewSubmissions', { data: { type: 'betaAppReviewSubmissions', relationships: { build: { data: { type: 'builds', id: build.id } } } } });
-  // Only one build per version can wait for review; the next build after that review is submitted normally
+  // Only one build per version can wait for review; testflight-catchup.yml submits the newest build afterwards
   if (sub.json?.errors?.some((e) => e.code === 'ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW')) {
-    console.log(`::warning::build ${BUILD_NUMBER} is in ${GROUP} but not submitted: another build of this version is still in Beta App Review`);
+    console.log(`::warning::build ${build.attributes.version} is in ${GROUP} but not submitted yet: another build of this version is still in Beta App Review. The testflight-catchup workflow submits it once that review is decided.`);
   } else if (sub.status >= 300) {
     throw new Error(`POST /v1/betaAppReviewSubmissions -> ${sub.status} ${JSON.stringify(sub.json?.errors ?? sub.json)}`);
   }
