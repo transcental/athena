@@ -56,7 +56,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       backgroundImage: './assets/android-icon-background.png',
       monochromeImage: './assets/android-icon-monochrome.png',
     },
-    blockedPermissions: ['android.permission.RECORD_AUDIO', 'android.permission.WRITE_CALENDAR'],
+    // WRITE_CALENDAR stays: expo-calendar asks for read and write together and checks both on every call, so
+    // blocking it made Android deny the request without a dialog (the app never writes events)
+    blockedPermissions: ['android.permission.RECORD_AUDIO'],
     predictiveBackGestureEnabled: false,
   },
   plugins: [

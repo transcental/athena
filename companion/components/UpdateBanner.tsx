@@ -1,25 +1,24 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AppState, StyleSheet, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SafeAreaInsetsContext, useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { decide, dueForCheck } from '../lib/updatePolicy';
+import { decide } from '../lib/updatePolicy';
 import { PlayUpdate } from '../modules/play-update';
 import { Body, Button, useColours } from './ui';
 
 const AUTO_STARTED_KEY = 'athena.playUpdate.autoStarted';
 
 /**
- * Android: when Play has a newer build for this phone, open Play's update screen once by itself and keep a
- * banner with an Update button until it's installed. Renders nothing on iOS (TestFlight updates the app) and
- * for installs that didn't come from Play.
+ * Android: asks Play on launch and every time the app comes to the front whether a newer build is available
+ * (cheap, answered locally by Play). A new build opens Play's update screen once by itself; an interrupted
+ * update is resumed each time, as Play asks. Does nothing on iOS (TestFlight updates the app) and for installs
+ * that didn't come from Play.
  */
-export function UpdateBanner() {
-  const [show, setShow] = useState(false);
+export function useStoreUpdate() {
+  const [available, setAvailable] = useState(false);
   const [busy, setBusy] = useState(false);
-  const lastCheck = useRef<number | null>(null);
-  const colours = useColours();
-  const insets = useSafeAreaInsets();
+  const checking = useRef(false);
 
   const start = useCallback(async () => {
     if (!PlayUpdate) return;
@@ -34,13 +33,13 @@ export function UpdateBanner() {
   }, []);
 
   const check = useCallback(async () => {
-    if (!PlayUpdate || !dueForCheck(lastCheck.current, Date.now())) return;
-    lastCheck.current = Date.now();
+    if (!PlayUpdate || checking.current) return;
+    checking.current = true;
     try {
       const info = await PlayUpdate.check();
       const stored = await AsyncStorage.getItem(AUTO_STARTED_KEY).catch(() => null);
       const decision = decide(info, stored === null ? null : Number(stored));
-      setShow(decision.showBanner);
+      setAvailable(decision.showBanner);
       if (decision.autoStart) {
         await AsyncStorage.setItem(AUTO_STARTED_KEY, String(info.versionCode)).catch(() => {});
         await start();
@@ -48,7 +47,9 @@ export function UpdateBanner() {
     } catch (e) {
       // Not installed from Play, no Play services, or offline: say nothing (logcat shows why)
       console.log(`play update check unavailable: ${e instanceof Error ? e.message : String(e)}`);
-      setShow(false);
+      setAvailable(false);
+    } finally {
+      checking.current = false;
     }
   }, [start]);
 
@@ -59,12 +60,24 @@ export function UpdateBanner() {
     return () => sub.remove();
   }, [check]);
 
-  if (!show) return null;
+  return { available, busy, start };
+}
+
+/** The banner pads itself for the status bar, so what's below it gets no top inset while it shows. */
+export function BelowBanner({ banner, children }: { banner: boolean; children: ReactNode }) {
+  const insets = useSafeAreaInsets();
+  if (!banner) return <>{children}</>;
+  return <SafeAreaInsetsContext.Provider value={{ ...insets, top: 0 }}>{children}</SafeAreaInsetsContext.Provider>;
+}
+
+export function UpdateBanner({ busy, onUpdate }: { busy: boolean; onUpdate: () => void }) {
+  const colours = useColours();
+  const insets = useSafeAreaInsets();
   return (
     <View style={[styles.banner, { paddingTop: insets.top + 8, backgroundColor: colours.card, borderColor: colours.border }]}>
       <Body style={styles.text}>A new version of athena is ready.</Body>
       <View style={styles.button}>
-        <Button title="Update" onPress={start} busy={busy} />
+        <Button title="Update" onPress={onUpdate} busy={busy} />
       </View>
     </View>
   );

@@ -32,7 +32,9 @@ export async function request<T>(path: string, opts: Options = {}): Promise<T> {
   let res: Response;
   try {
     res = await fetch(API_BASE + path, { method: opts.method ?? 'GET', headers, body, signal: abort.signal });
-  } catch {
+  } catch (e) {
+    // Shown to the user as a connection problem; logcat/Console keeps the real reason
+    console.log(`request ${opts.method ?? 'GET'} ${path} failed before a response: ${e instanceof Error ? e.message : String(e)}`);
     throw new ApiError(0, 'network');
   } finally {
     clearTimeout(timer);

@@ -62,8 +62,9 @@ export default function Feedback() {
       form.append('text', text.trim());
       form.append('category', category);
       if (shot) {
-        // React Native's FormData takes a file as {uri, name, type}
-        form.append('screenshot', { uri: shot.uri, name: 'screenshot.jpg', type: shot.mimeType } as unknown as Blob);
+        // Expo's fetch (the global one since SDK 52) rejects React Native's {uri, name, type} parts, which made
+        // every feedback with a screenshot fail as a network error; an expo-file-system File is read as bytes
+        form.append('screenshot', new File(shot.uri) as unknown as Blob, 'screenshot');
       }
       await api.sendFeedback(form);
       setText('');

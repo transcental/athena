@@ -3,7 +3,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
 import { AppState, Platform, View } from 'react-native';
 
-import { UpdateBanner } from '../components/UpdateBanner';
+import { BelowBanner, UpdateBanner, useStoreUpdate } from '../components/UpdateBanner';
 import { Body, Screen, Title } from '../components/ui';
 import { syncCalendars } from '../lib/calendar';
 import { API_BASE } from '../lib/config';
@@ -21,6 +21,7 @@ function onForeground() {
 export default function RootLayout() {
   const session = useSession();
   const paired = session.status === 'paired';
+  const update = useStoreUpdate();
 
   useEffect(() => {
     void loadSession();
@@ -46,7 +47,8 @@ export default function RootLayout() {
   return (
     <View style={{ flex: 1 }}>
       <StatusBar style="auto" />
-      <UpdateBanner />
+      {update.available && <UpdateBanner busy={update.busy} onUpdate={update.start} />}
+      <BelowBanner banner={update.available}>
       <Stack>
         <Stack.Protected guard={paired}>
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
@@ -56,6 +58,7 @@ export default function RootLayout() {
           <Stack.Screen name="pair" options={{ headerShown: false }} />
         </Stack.Protected>
       </Stack>
+      </BelowBanner>
     </View>
   );
 }

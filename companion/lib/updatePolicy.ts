@@ -20,10 +20,3 @@ export function decide(info: UpdateInfo | null, lastAutoStarted: number | null):
   if (info.availability !== 'available' || !info.immediateAllowed) return { showBanner: false, autoStart: false };
   return { showBanner: true, autoStart: lastAutoStarted !== info.versionCode };
 }
-
-/** Checks run on launch and when the app comes to the front, but not more often than this. */
-export const CHECK_INTERVAL_MS = 5 * 60_000;
-
-export function dueForCheck(lastCheck: number | null, now: number): boolean {
-  return lastCheck === null || now - lastCheck >= CHECK_INTERVAL_MS;
-}

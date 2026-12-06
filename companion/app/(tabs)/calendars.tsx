@@ -42,10 +42,10 @@ export default function Calendars() {
   );
 
   async function allow() {
-    const granted = await requestPermission();
+    const { granted, canAskAgain } = await requestPermission();
     if (!granted) {
-      // Once refused, iOS and Android only let Settings change it
-      await Linking.openSettings();
+      // Refused for good (or "don't ask again"): only Settings can change it now
+      if (!canAskAgain) await Linking.openSettings();
       return;
     }
     await load();

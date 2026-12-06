@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { CHECK_INTERVAL_MS, decide, dueForCheck, type UpdateInfo } from './updatePolicy.ts';
+import { decide, type UpdateInfo } from './updatePolicy.ts';
 
 const available = (versionCode: number, immediateAllowed = true): UpdateInfo => ({ availability: 'available', versionCode, immediateAllowed });
 
@@ -22,10 +22,4 @@ test('nothing when there is no update, Play cannot say, or the immediate flow is
   assert.deepEqual(decide({ availability: 'none', versionCode: 0, immediateAllowed: false }, null), none);
   assert.deepEqual(decide({ availability: 'unknown', versionCode: 0, immediateAllowed: false }, null), none);
   assert.deepEqual(decide(available(7, false), null), none);
-});
-
-test('checks are throttled', () => {
-  assert.equal(dueForCheck(null, 1000), true);
-  assert.equal(dueForCheck(1000, 1000 + CHECK_INTERVAL_MS - 1), false);
-  assert.equal(dueForCheck(1000, 1000 + CHECK_INTERVAL_MS), true);
 });

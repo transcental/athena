@@ -35,9 +35,11 @@ export async function hasPermission(): Promise<boolean> {
   return (await Calendar.getCalendarPermissions()).granted;
 }
 
-export async function requestPermission(): Promise<boolean> {
+/** canAskAgain false means the system won't show its dialog any more; only Settings can change it. */
+export async function requestPermission(): Promise<{ granted: boolean; canAskAgain: boolean }> {
   // Full access: iOS 17's write-only access can't read events
-  return (await Calendar.requestCalendarPermissions(false)).granted;
+  const result = await Calendar.requestCalendarPermissions(false);
+  return { granted: result.granted, canAskAgain: result.canAskAgain };
 }
 
 export async function deviceCalendars(): Promise<(DeviceCalendar & { source: string })[]> {
