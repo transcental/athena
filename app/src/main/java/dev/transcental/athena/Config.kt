@@ -30,6 +30,8 @@ data class Config(
     val nightEnd: LocalTime,
     val dashboardSeconds: Int,
     val mixAimor: Boolean,
+    /** Also show the night clock whenever the room is dark (needs a working light sensor). */
+    val autoNight: Boolean,
 ) {
     val hasImmich get() = immichUrl.isNotEmpty() && immichApiKey.isNotEmpty() && immichAlbumId.isNotEmpty()
     val hasHa get() = haUrl.isNotEmpty() && haToken.isNotEmpty()
@@ -70,6 +72,7 @@ data class Config(
                 nightEnd = LocalTime.parse(display.optString("nightEnd", "07:00")),
                 dashboardSeconds = display.optInt("dashboardSeconds", 60).coerceIn(10, 600),
                 mixAimor = display.optBoolean("mixAimor", false),
+                autoNight = display.optBoolean("autoNight", true),
             )
         }
     }

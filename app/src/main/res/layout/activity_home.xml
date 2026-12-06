@@ -140,32 +140,81 @@
         layout="@layout/dashboard"
         android:visibility="gone" />
 
-    <LinearLayout
+    <!-- Night clock: dim and warm, drifting slowly around the screen -->
+    <FrameLayout
         android:id="@+id/night"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="#FF000000"
-        android:gravity="center"
-        android:orientation="vertical"
         android:visibility="gone">
 
-        <TextView
-            android:id="@+id/nightTime"
-            style="@style/Dash"
+        <LinearLayout
+            android:id="@+id/nightBlock"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#FF8A7A6A"
-            android:textSize="160sp" />
+            android:layout_gravity="center"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
 
-        <TextView
-            android:id="@+id/nightSub"
-            style="@style/Dash"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
-            android:textColor="#FF6B5E52"
-            android:textSize="48sp" />
-    </LinearLayout>
+            <TextView
+                android:id="@+id/nightDate"
+                style="@style/Dash"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="#FF6B5E52"
+                android:textSize="40sp" />
+
+            <TextView
+                android:id="@+id/nightTime"
+                style="@style/Dash"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textColor="#FF8A7A6A"
+                android:textSize="160sp" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/nightSub"
+                    style="@style/Dash"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:textColor="#FF6B5E52"
+                    android:textSize="48sp" />
+
+                <ImageView
+                    android:id="@+id/nightWeatherIcon"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:layout_marginStart="40dp"
+                    android:layout_marginEnd="12dp"
+                    android:contentDescription="@null"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/nightOutside"
+                    style="@style/Dash"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:textColor="#FF6B5E52"
+                    android:textSize="48sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/nightMoon"
+                style="@style/Dash"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp"
+                android:textColor="#FF4F453C"
+                android:textSize="32sp" />
+        </LinearLayout>
+    </FrameLayout>
 
     <!-- Pairing: a QR code and code for the companion app or the visitor upload page -->
     <LinearLayout

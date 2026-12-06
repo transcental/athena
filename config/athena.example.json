@@ -29,6 +29,7 @@
     "nightStart": "23:00",
     "nightEnd": "07:00",
     "dashboardSeconds": 60,
-    "mixAimor": false
+    "mixAimor": false,
+    "autoNight": true
   }
 }

@@ -3,9 +3,15 @@ package dev.transcental.athena
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.app.Activity
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.PorterDuff
 import android.graphics.drawable.BitmapDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +26,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.File
+import java.time.Instant
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -27,6 +34,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.Random
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -65,6 +73,12 @@ class HomeActivity : Activity() {
     @Volatile private var dashboardVisible = false
     private var night = false
 
+    // The ambient light sensor, if the frame has one: night mode also comes on in a dark room
+    private var sensors: SensorManager? = null
+    private var lightSensor: Sensor? = null
+    private val roomLight = RoomLight()
+    private val drift = Random()
+
     // Last fetch times, in elapsedRealtime
     private var lastPhotos = 0L
     private var lastStates = 0L
@@ -101,11 +115,13 @@ class HomeActivity : Activity() {
         net.scheduleWithFixedDelay({ safely("data tick") { dataTick() } }, 0, 20, TimeUnit.SECONDS)
         photosNet.scheduleWithFixedDelay({ safely("photo tick") { photoTick() } }, 2, 60, TimeUnit.SECONDS)
         inboxThread.execute { inbox.run({ config }, ::clockValid) }
+        startLightSensor()
         minuteTick.run()
         main.postDelayed(slideTick, 1000)
     }
 
     override fun onDestroy() {
+        sensors?.unregisterListener(lightListener)
         main.removeCallbacksAndMessages(null)
         net.shutdownNow()
         photosNet.shutdownNow()
@@ -291,18 +307,61 @@ class HomeActivity : Activity() {
         override fun run() {
             refreshText()
             updateNight()
+            if (night) driftNightClock()
             val ms = System.currentTimeMillis()
             main.postDelayed(this, 60_000 - ms % 60_000 + 50)
         }
     }
 
     private fun updateNight() {
-        val isNight = config.isNight(LocalDateTime.now().toLocalTime())
+        val dark = config.autoNight && roomLight.isDark(SystemClock.elapsedRealtime())
+        val isNight = config.isNight(LocalDateTime.now().toLocalTime()) || dark
         if (isNight == night) return
         night = isNight
         findViewById<View>(R.id.night).visibility = if (night) View.VISIBLE else View.GONE
+        // Its size is only known after the next layout
+        if (night) findViewById<View>(R.id.night).post { driftNightClock() }
         window.attributes = window.attributes.apply { screenBrightness = if (night) 0.02f else -1f }
         if (!night) main.post(slideTick)
+    }
+
+    private fun startLightSensor() {
+        val manager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        val sensor = manager.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return
+        sensors = manager
+        lightSensor = sensor
+        if (!manager.registerListener(lightListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)) Log.w(TAG, "light sensor did not register")
+    }
+
+    private val lightListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val now = SystemClock.elapsedRealtime()
+            val wasDark = roomLight.isDark(now)
+            roomLight.reading(event.values[0], now)
+            if (roomLight.isDark(now) != wasDark) updateNight()
+            // A dark spell counts after a while with no new readings, so check again when it would
+            main.removeCallbacks(darkCheck)
+            roomLight.msUntilDark(now)?.takeIf { it > 0 }?.let { main.postDelayed(darkCheck, it + 50) }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private val darkCheck = Runnable { updateNight() }
+
+    /** Glides the night clock to a new spot near the middle, so the dark screen isn't static. */
+    private fun driftNightClock() {
+        val area = findViewById<View>(R.id.night)
+        val block = findViewById<View>(R.id.nightBlock)
+        if (area.width == 0 || block.width == 0) return
+        val maxX = ((area.width - block.width) / 2f * 0.8f).coerceAtLeast(0f)
+        val maxY = ((area.height - block.height) / 2f * 0.8f).coerceAtLeast(0f)
+        block.animate().cancel()
+        block.animate()
+            .translationX((drift.nextFloat() * 2 - 1) * maxX)
+            .translationY((drift.nextFloat() * 2 - 1) * maxY)
+            .setDuration(4000)
+            .start()
     }
 
     private fun refreshText() {
@@ -323,8 +382,19 @@ class HomeActivity : Activity() {
         }
         if (statsShown) renderStats(now, there)
 
+        text(R.id.nightDate, now.format(longDate))
         text(R.id.nightTime, now.format(timeFmt))
-        text(R.id.nightSub, listOf("${config.zoneLabel} ${there.format(timeFmt)}", outside).filter { it.isNotBlank() }.joinToString("   "))
+        text(R.id.nightSub, "${config.zoneLabel} ${there.format(timeFmt)}")
+        text(R.id.nightOutside, outside)
+        findViewById<ImageView>(R.id.nightWeatherIcon).apply {
+            if (tag != icon) {
+                if (icon != 0) setImageResource(icon) else setImageDrawable(null)
+                setColorFilter(0xFF6B5E52.toInt(), PorterDuff.Mode.SRC_IN)
+                tag = icon
+            }
+            visibility = if (icon == 0 || outside.isEmpty()) View.GONE else View.VISIBLE
+        }
+        text(R.id.nightMoon, Moon.phase(Instant.now()))
 
         updateStatus()
         updateEmptyState()
@@ -728,12 +798,26 @@ class HomeActivity : Activity() {
             "factory: ${factory.stats?.let { "ok ${ago(it.fetchedAt)}" } ?: "no data"}, error: ${factory.lastError ?: "none"}",
             "hub inbox: ${if (c.hasHub) (if (inbox.connected) "connected" else "not connected") else "not set up"}, error: ${inbox.lastError ?: "none"}",
             "hub calendar: ${if (c.hasHub) "last sync ${ago(hub.calendarSync)}, ${hub.events.size} events from ${hub.calendarPeople} people" else "not set up"}, error: ${hub.calendarError ?: "none"}",
+            "light sensor: ${lightDiagnostics()}",
             "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
             "",
             "Tap to close.",
         )
         text(R.id.diagnosticsText, lines.joinToString("\n"))
         findViewById<View>(R.id.diagnostics).visibility = View.VISIBLE
+    }
+
+    private fun lightDiagnostics(): String {
+        val sensor = lightSensor ?: return "none (night mode follows the hours only)"
+        val now = SystemClock.elapsedRealtime()
+        val reading = roomLight.lux?.let { String.format(Locale.UK, "%.1f lux", it) } ?: "no reading yet"
+        val state = when {
+            !config.autoNight -> "auto night off in config.json"
+            !roomLight.trusted -> "not trusted until it reads a lit room"
+            roomLight.isDark(now) -> "room dark"
+            else -> "room lit"
+        }
+        return "${sensor.name}, $reading, $state"
     }
 
     /** Where each frame setting came from: the hub (admins, via the web dashboard) or config.json. */
