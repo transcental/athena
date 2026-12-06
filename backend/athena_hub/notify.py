@@ -1,6 +1,6 @@
 """Short alerts to Amber over Signal, through her signal-cli-rest-api bot (behind secured-signal-api).
 
-Built from server-side values only: no tokens, codes or user-entered text.
+Built from server-side values and the feedback agent's short status notes only: no tokens, codes or user-entered text.
 """
 import logging
 

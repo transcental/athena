@@ -455,6 +455,13 @@ def test_signal_alert_shape(settings):
     assert seen == {"auth": "Bearer t", "path": "/v2/send", "body": {"message": "Title\nBody", "recipients": ["+2"], "number": "+1"}}
 
 
+def test_no_signal_alert_without_signal_config(settings):
+    from athena_hub.notify import alert
+    seen = []
+    asyncio.run(alert(settings, "Title", "Body", transport=httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(201))))
+    assert seen == []
+
+
 def test_joining_with_the_code_tells_the_frame(client, frame_token, settings):
     start = client.get("/v1/frame/inbox?after=-1", headers=bearer(frame_token)).json()["seq"]
     pair_phone(client, frame_token, person="Sam")

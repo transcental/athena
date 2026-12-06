@@ -1108,15 +1108,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=204)
 
     @app.post("/v1/agent/feedback/{fid}/status", status_code=204)
-    def agent_status(fid: str, body: FeedbackStatus, client=Depends(require("feedback:status"))):
+    async def agent_status(fid: str, body: FeedbackStatus, client=Depends(require("feedback:status"))):
         # Shown to the person who sent the feedback, so keep it to one plain line
         note = " ".join("".join(ch if ch.isprintable() else " " for ch in body.note or "").split()) or None
         with db.closing(conn()) as c, db.transaction(c):
-            n = c.execute("UPDATE feedback SET status = ?, status_note = ?, status_updated_at = ? WHERE id = ?",
-                          (body.status, note, auth.iso(auth.now()), fid)).rowcount
-            if n == 0:
+            old = c.execute("SELECT category, status, status_note FROM feedback WHERE id = ?", (fid,)).fetchone()
+            if old is None:
                 raise HTTPException(404, "not_found")
+            c.execute("UPDATE feedback SET status = ?, status_note = ?, status_updated_at = ? WHERE id = ?",
+                      (body.status, note, auth.iso(auth.now()), fid))
             auth.audit(c, client["id"], "feedback_status", fid)
+        # Amber hears about every change the agent makes. A retry of the same call stays quiet, but a new note under the same
+        # status ("Ready for Amber to review") is news. Never the feedback text or who sent it: only the agent's own note.
+        if (old["status"], old["status_note"]) != (body.status, note):
+            notify_later(f"athena: feedback {body.status}", f"{fid[:11]} ({old['category']}): {note or 'no note'}")
         return Response(status_code=204)
 
     return app

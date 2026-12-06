@@ -142,3 +142,7 @@ The hub does not check the RSA signature itself.
   `POST /v1/agent/feedback/{id}/ack`.
 - `POST /v1/agent/feedback/{id}/status` `{status: triaged|building|shipped|declined, note}` → 204. `note` is ≤ 300
   characters, shown to the person who sent the feedback.
+  When the status or note changes, the hub also sends Amber a Signal alert in the background (only when Signal is
+  configured): `athena: feedback <status>` with the id's first 11 characters, the category and the note. Never the
+  feedback text, the sender's name or device. Repeating the same status and note sends nothing; a failed send never
+  fails the request.

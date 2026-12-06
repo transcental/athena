@@ -2,6 +2,7 @@
 
 Passkeys use a software authenticator (a P-256 key with "none" attestation), so the real webauthn verification runs.
 """
+import asyncio
 import base64
 import hashlib
 import io
@@ -10,18 +11,20 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import cbor2
+import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from athena_hub import admin, auth, db, web
+from athena_hub import admin, auth, db, notify, web
 from athena_hub.app import STATIC, WindowLimit, create_app
 from athena_hub.config import Settings, parse_ids
 from conftest import bearer, jpeg_bytes, make_token, pair_phone
@@ -523,6 +526,60 @@ def test_feedback_status_reaches_the_sender(hub, frame, web_settings):
     assert hub.post(f"/v1/agent/feedback/{fid}/status", json={"status": "shipped"}, headers=bearer(phone)).status_code == 401
     # Someone else's feedback isn't in their list
     assert hub.get("/v1/me/feedback", headers=bearer(phone)).json()["items"] == []
+
+
+def test_feedback_status_changes_alert_amber(hub, frame, web_settings, monkeypatch):
+    sent = []
+
+    def fake_alert(settings, title, message):
+        sent.append((title, message))
+        return asyncio.sleep(0)
+
+    monkeypatch.setattr("athena_hub.app.alert", fake_alert)
+    pair_browser(hub, frame, person="Sam", device="Sam's Laptop")
+    fid = hub.post("/v1/feedback", data={"text": "The clock is too small", "category": "bug"}, headers=X).json()["id"]
+    agent = make_token(web_settings, "agent", "poller")
+
+    def set_status(status, note=None, target=fid):
+        return hub.post(f"/v1/agent/feedback/{target}/status", json={"status": status, "note": note}, headers=bearer(agent)).status_code
+
+    sent.clear()
+    assert set_status("triaged", "Making the\nclock bigger.") == 204
+    assert sent == [("athena: feedback triaged", f"{fid[:11]} (bug): Making the clock bigger.")]
+    # A retry of the same call says nothing new; a new note under the same status does
+    assert set_status("triaged", "Making the clock bigger.") == 204
+    assert set_status("triaged", "Ready for review") == 204
+    assert set_status("building") == 204
+    assert [m for _, m in sent[1:]] == [f"{fid[:11]} (bug): Ready for review", f"{fid[:11]} (bug): no note"]
+    # Failed calls change nothing, so they say nothing
+    assert set_status("shipped", target="fb_nope") == 404
+    assert set_status("shipped", "x" * 301) == 422
+    assert len(sent) == 3
+    # Never the feedback text, the sender's name or their device
+    assert not any(word in title + message for title, message in sent for word in ("clock is too small", "Sam", "Laptop"))
+
+
+def test_feedback_alert_failure_does_not_fail_the_status(admin_session, web_settings, monkeypatch):
+    seen = []
+
+    def down(request):
+        seen.append(json.loads(request.content)["message"])
+        raise httpx.ConnectError("signal is down")
+
+    real_alert = notify.alert
+    monkeypatch.setattr("athena_hub.app.alert", lambda s, title, message: real_alert(s, title, message, transport=httpx.MockTransport(down)))
+    settings = replace(web_settings, signal_url="https://signal.test", signal_token="t", signal_to="+2")
+    with TestClient(create_app(settings)) as c:
+        pair_browser(c, make_token(settings, "frame", "frame"), person="Sam")
+        fid = c.post("/v1/feedback", data={"text": "hi", "category": "idea"}, headers=X).json()["id"]
+        agent = make_token(settings, "agent", "poller")
+        r = c.post(f"/v1/agent/feedback/{fid}/status", json={"status": "declined", "note": "Asked Amber"}, headers=bearer(agent))
+        assert r.status_code == 204
+        deadline = time.monotonic() + 5
+        while not any(m.startswith("athena: feedback") for m in seen) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert f"athena: feedback declined\n{fid[:11]} (idea): Asked Amber" in seen
+        assert c.get("/v1/me/feedback").json()["items"][0]["status"] == "declined"
 
 
 # ---- Admin ---------------------------------------------------------------------------
