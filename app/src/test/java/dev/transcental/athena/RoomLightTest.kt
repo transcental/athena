@@ -15,7 +15,7 @@ class RoomLightTest {
         r.reading(0f, 0)
         assertFalse(r.isDark(60 * minute))
         assertNull(r.msUntilDark(60 * minute))
-        assertFalse(r.trusted)
+        assertFalse(r.trusted(60 * minute))
     }
 
     @Test fun darkAfterTwoMinutesBelowTheThreshold() {
@@ -57,13 +57,38 @@ class RoomLightTest {
         assertFalse(r.isDark(7 * minute))
     }
 
+    @Test fun darkExpiresWhenTheSensorGoesQuiet() {
+        val hour = 60 * minute
+        val r = RoomLight()
+        r.reading(200f, 0)
+        r.reading(1f, hour)
+        assertTrue(r.isDark(hour + 3 * minute))
+        assertTrue(r.isDark(4 * hour))
+        // No reading for over three hours: back to the night hours alone
+        assertFalse(r.isDark(4 * hour + 1))
+        // A fresh dark reading counts again straight away; the spell never ended
+        r.reading(1f, 5 * hour)
+        assertTrue(r.isDark(5 * hour))
+    }
+
+    @Test fun trustLapsesWithoutALitRoom() {
+        val hour = 60 * minute
+        val r = RoomLight()
+        r.reading(200f, 0)
+        assertTrue(r.trusted(36 * hour))
+        assertFalse(r.trusted(36 * hour + 1))
+        r.reading(0f, 40 * hour)
+        assertFalse(r.isDark(41 * hour))
+        assertNull(r.msUntilDark(41 * hour))
+    }
+
     @Test fun badReadingsAreIgnored() {
         val r = RoomLight()
         r.reading(Float.NaN, 0)
         r.reading(Float.POSITIVE_INFINITY, 0)
         r.reading(-3f, 0)
         assertNull(r.lux)
-        assertFalse(r.trusted)
+        assertFalse(r.trusted(0))
     }
 }
 

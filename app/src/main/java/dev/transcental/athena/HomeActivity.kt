@@ -307,7 +307,8 @@ class HomeActivity : Activity() {
         override fun run() {
             refreshText()
             updateNight()
-            if (night) driftNightClock()
+            // After the new text is laid out, so the drift fits its new size
+            if (night) findViewById<View>(R.id.night).post { driftNightClock() }
             val ms = System.currentTimeMillis()
             main.postDelayed(this, 60_000 - ms % 60_000 + 50)
         }
@@ -336,12 +337,11 @@ class HomeActivity : Activity() {
     private val lightListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
             val now = SystemClock.elapsedRealtime()
-            val wasDark = roomLight.isDark(now)
             roomLight.reading(event.values[0], now)
-            if (roomLight.isDark(now) != wasDark) updateNight()
+            updateNight()
             // A dark spell counts after a while with no new readings, so check again when it would
             main.removeCallbacks(darkCheck)
-            roomLight.msUntilDark(now)?.takeIf { it > 0 }?.let { main.postDelayed(darkCheck, it + 50) }
+            roomLight.msUntilDark(now)?.let { main.postDelayed(darkCheck, it + 50) }
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -813,7 +813,7 @@ class HomeActivity : Activity() {
         val reading = roomLight.lux?.let { String.format(Locale.UK, "%.1f lux", it) } ?: "no reading yet"
         val state = when {
             !config.autoNight -> "auto night off in config.json"
-            !roomLight.trusted -> "not trusted until it reads a lit room"
+            !roomLight.trusted(now) -> "not trusted until it reads a lit room"
             roomLight.isDark(now) -> "room dark"
             else -> "room lit"
         }
