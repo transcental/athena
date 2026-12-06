@@ -90,6 +90,7 @@ const puts: string[] = [];
 const published: Published[] = [];
 let postStatus = 201;
 let badAuth = 0;
+let heads = 0;
 
 const files = {
   'bundles/android-entry.hbc': Buffer.from('android bytecode'),
@@ -147,15 +148,19 @@ before(async () => {
 
   server = createServer(async (req, res) => {
     const data = await body(req);
-    if (req.method !== 'HEAD' && req.headers.authorization !== `Bearer ${TOKEN}`) {
+    if (req.method === 'HEAD') {
+      // Like the real hub (FastAPI doesn't answer HEAD on GET routes)
+      heads++;
+      res.writeHead(405).end();
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) {
       badAuth++;
       res.writeHead(401).end();
       return;
     }
     const asset = req.url?.match(/^\/v1\/updates\/assets\/([0-9a-f]{64})$/);
-    if (asset && req.method === 'HEAD') {
-      res.writeHead(stored.has(asset[1]!) ? 200 : 404).end();
-    } else if (asset && req.method === 'PUT') {
+    if (asset && req.method === 'PUT') {
       const key = asset[1]!;
       puts.push(key);
       if (sha256(data).digest('hex') !== key) {
@@ -208,11 +213,12 @@ function reset() {
   published.length = 0;
   postStatus = 201;
   badAuth = 0;
+  heads = 0;
 }
 
 test('publishes both platforms: files once, then a signed manifest each', async () => {
   reset();
-  // Already on the hub from an earlier update: not uploaded again
+  // Already on the hub from an earlier update: the hub says 200 and it isn't counted as uploaded
   const fontKey = sha256(files['assets/bbb']).digest('hex');
   stored.set(fontKey, { type: 'font/ttf', body: files['assets/bbb'] });
 
@@ -221,8 +227,8 @@ test('publishes both platforms: files once, then a signed manifest each', async 
   assert.equal(badAuth, 0);
   assert.match(run.stdout, /android: published update [0-9a-f-]{36} for runtime rv-android \(4 files, 3 uploaded\)/);
   assert.match(run.stdout, /ios: published update [0-9a-f-]{36} for runtime rv-ios \(2 files, 1 uploaded\)/);
-  assert.ok(!puts.includes(fontKey), 'a file the hub has is skipped');
-  assert.equal(new Set(puts).size, puts.length, 'each file uploaded at most once');
+  assert.equal(heads, 0, 'no HEAD requests');
+  assert.equal(stored.get(fontKey)?.type, 'font/ttf', 'the stored copy is unchanged');
 
   assert.deepEqual(published.map((p) => p.platform), ['android', 'ios']);
   const ids = new Set<string>();

@@ -167,18 +167,20 @@ Play (on Android the Play In-App Updates banner covers that).
   gives each platform exactly the env its store workflow has (`APPLE_TEAM_ID` for iOS only).
 - **Signing.** CI signs each manifest (RSA, SHA-256) with `ATHENA_UPDATES_PRIVATE_KEY`; the app checks it against
   `certs/updates.pem`, which is built in. The manifest holds every file's hash, so the files are covered too. The
-  hub stores and serves updates but can't make one the app would accept. A build without `certs/updates.pem`, or
-  without a hub URL, has updates turned off (`app.config.ts`).
+  hub stores and serves updates but can't make one the app would accept. A build without a hub URL has updates
+  turned off (`app.config.ts`).
 - **On the phone** (`lib/otaUpdates.ts`): at launch and when the app comes to the front (at most every 15 minutes)
-  it asks the hub and downloads a new update in the background. The update is applied the next time the app goes
-  to the background, never while it's in use; an upload cut off by that is retried from the queue as usual. Dev
+  it asks the hub and downloads a new update in the background. The update runs at the next cold start, or when the
+  app comes back after 10 minutes or more away (`lib/otaPolicy.ts`). Not on the way out: Android reports the photo
+  picker, permission dialogs and Settings as "background" too, and a reload there would lose what the user was
+  doing. Dev
   builds and the test builds' placeholder hub do nothing visible. If an update crashes at launch, expo-updates goes
   back to the previous one. Updates can't be withdrawn: publish a newer one.
 - **Publishing** (`scripts/publish-update.mjs`, no dependencies): after
   `npx expo export --platform android --platform ios --output-dir dist`, it resolves each platform's runtime
   version, builds the manifest (with the public app config, which the app reads its hub URL from when running an
-  update), signs it, checks the signature against `certs/updates.pem`, uploads the files the hub doesn't have yet
-  and then the manifest. By hand, from `companion/` with the store build's env:
+  update), signs it, checks the signature against `certs/updates.pem`, uploads the files (the hub keeps one copy
+  per content hash and answers 200 for one it already has) and then the manifest. By hand, from `companion/` with the store build's env:
 
   ```sh
   export EXPO_PUBLIC_ATHENA_API=https://athena.example.com   # your hub

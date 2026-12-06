@@ -65,7 +65,7 @@ async function hub(method, path, init = {}) {
     // fetch's own message names the host; keep it out of the log
     throw new Error(`${method} ${path} failed: ${e.cause?.code ?? e.cause?.errors?.[0]?.code ?? 'network error'}`);
   }
-  const text = method === 'HEAD' ? '' : await res.text();
+  const text = await res.text();
   return { status: res.status, text };
 }
 
@@ -111,10 +111,10 @@ async function publish(platform) {
   let uploaded = 0;
   for (const [key, { data, type }] of bytes) {
     const path = `/v1/updates/assets/${key}`;
-    if ((await hub('HEAD', path)).status === 200) continue;
+    // The hub answers 200 for a file it already has (content-addressed) and 201 for a new one
     const res = await hub('PUT', path, { headers: { 'Content-Type': type }, body: data });
     if (res.status !== 200 && res.status !== 201) throw new Error(`PUT asset ${key} -> ${res.status} ${res.text}`);
-    uploaded++;
+    if (res.status === 201) uploaded++;
   }
 
   const res = await hub('POST', '/v1/updates', {

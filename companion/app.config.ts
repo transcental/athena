@@ -1,6 +1,3 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-
 import type { ConfigContext, ExpoConfig } from 'expo/config';
 
 import pkg from './package.json';
@@ -17,8 +14,8 @@ const BUNDLE_ID = process.env.ATHENA_BUNDLE_ID ?? 'dev.transcental.athena';
 const APP_GROUP = `group.${BUNDLE_ID}`;
 const KEYCHAIN_GROUP = `${BUNDLE_ID}.shared`;
 
-// The public half of the key CI signs updates with (README, "Over-the-air updates"). Without it the app
-// takes no updates at all: an unsigned update would let whoever controls the hub run code in the app.
+// The public half of the key CI signs updates with (README, "Over-the-air updates"). The app rejects any
+// update whose signature doesn't verify against it, so whoever controls the hub still can't run code in the app.
 const UPDATES_CERT = './certs/updates.pem';
 
 function apiHost(url: string): string | null {
@@ -30,8 +27,8 @@ function apiHost(url: string): string | null {
   }
 }
 
-function updates(projectRoot: string): ExpoConfig['updates'] {
-  if (!API || !existsSync(join(projectRoot, UPDATES_CERT))) return { enabled: false };
+function updates(): ExpoConfig['updates'] {
+  if (!API) return { enabled: false };
   return {
     // Test builds have the placeholder URL: the check fails quietly and the built-in JS runs
     url: `${API}/v1/updates/manifest`,
@@ -44,7 +41,7 @@ function updates(projectRoot: string): ExpoConfig['updates'] {
   };
 }
 
-export default ({ config, projectRoot }: ConfigContext): ExpoConfig => ({
+export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'athena',
   slug: 'athena-companion',
@@ -57,7 +54,7 @@ export default ({ config, projectRoot }: ConfigContext): ExpoConfig => ({
   // Any native change gives a new runtime version, so an update only reaches binaries built from the same
   // native code. The fingerprint covers the whole public config (hub URL, team ID) but not the build number.
   runtimeVersion: { policy: 'fingerprint' },
-  updates: updates(projectRoot),
+  updates: updates(),
   ios: {
     bundleIdentifier: BUNDLE_ID,
     buildNumber: String(BUILD),
