@@ -20,12 +20,13 @@ class FrameSettingsTest {
 
     @Test fun everyFieldOverlays() {
         val c = base.withOverrides(JSONObject("""
-            {"slideSeconds": 30, "dashboardSeconds": 90, "nightStart": "22:30", "nightEnd": "06:45",
+            {"slideSeconds": 30, "nightSlideSeconds": 600, "dashboardSeconds": 90, "nightStart": "22:30", "nightEnd": "06:45",
              "zone": "America/New_York", "zoneLabel": "NYC", "mixAimor": true,
              "roomTemperature": "sensor.x", "roomHumidity": "sensor.y", "weather": "weather.z",
              "calendars": ["calendar.a", "calendar.b_2"]}
         """))
         assertEquals(30, c.slideSeconds)
+        assertEquals(600, c.nightSlideSeconds)
         assertEquals(90, c.dashboardSeconds)
         assertEquals(LocalTime.of(22, 30), c.nightStart)
         assertEquals(LocalTime.of(6, 45), c.nightEnd)
@@ -43,7 +44,7 @@ class FrameSettingsTest {
 
     @Test fun invalidValuesAreIgnoredAndReported() {
         val json = JSONObject("""
-            {"slideSeconds": 5, "dashboardSeconds": 30.5, "nightStart": "25:00", "nightEnd": 7,
+            {"slideSeconds": 5, "nightSlideSeconds": 30, "dashboardSeconds": 30.5, "nightStart": "25:00", "nightEnd": 7,
              "zone": "Mars/Olympus", "zoneLabel": "", "mixAimor": "yes",
              "roomTemperature": "../config/core", "roomHumidity": "", "weather": "Weather.Home",
              "calendars": ["calendar.a", "sensor.b"]}
@@ -52,6 +53,13 @@ class FrameSettingsTest {
         val parsed = FrameSettings.parse(json)
         assertTrue(parsed.values.isEmpty())
         assertEquals(FrameSettings.FIELDS, parsed.invalid)
+    }
+
+    @Test fun nightSlideSecondsHasItsOwnRange() {
+        assertEquals(mapOf("nightSlideSeconds" to 3600), FrameSettings.parse(JSONObject("""{"nightSlideSeconds": 3600}""")).values)
+        assertEquals(listOf("nightSlideSeconds"), FrameSettings.parse(JSONObject("""{"nightSlideSeconds": 3601}""")).invalid)
+        assertEquals(listOf("nightSlideSeconds"), FrameSettings.parse(JSONObject("""{"nightSlideSeconds": 1e12}""")).invalid)
+        assertEquals(300, Config.load(File("/nonexistent")).nightSlideSeconds)
     }
 
     @Test fun nullAndUnknownFieldsAreMissingNotInvalid() {

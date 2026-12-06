@@ -140,12 +140,12 @@
         layout="@layout/dashboard"
         android:visibility="gone" />
 
-    <!-- Night clock: dim and warm, drifting slowly around the screen -->
+    <!-- Night clock: dim and warm, drifting slowly around the screen, over the photos behind a dark scrim -->
     <FrameLayout
         android:id="@+id/night"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#FF000000"
+        android:background="#C8000000"
         android:visibility="gone">
 
         <LinearLayout

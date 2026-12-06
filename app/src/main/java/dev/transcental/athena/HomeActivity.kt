@@ -224,8 +224,9 @@ class HomeActivity : Activity() {
     private val slideTick = object : Runnable {
         override fun run() {
             main.removeCallbacks(this)
-            if (!night) nextSlide()
-            main.postDelayed(this, config.slideSeconds * 1000L)
+            nextSlide()
+            // At night the photos carry on behind the dimmed night clock, just more slowly
+            main.postDelayed(this, (if (night) config.nightSlideSeconds else config.slideSeconds) * 1000L)
         }
     }
 
@@ -272,7 +273,7 @@ class HomeActivity : Activity() {
         incoming.bringToFront()
         slidesShown++
         // Every 5th photo also shows the stats panel at the top
-        if (slidesShown % 5 == 0) showStats() else hideStats()
+        if (slidesShown % 5 == 0 && !night) showStats() else hideStats()
         // Keep the overlay and other layers above the photos
         listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.shared, R.id.dashboard, R.id.night, R.id.pairing, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
@@ -318,12 +319,20 @@ class HomeActivity : Activity() {
         val dark = config.autoNight && roomLight.isDark(SystemClock.elapsedRealtime())
         val isNight = config.isNight(LocalDateTime.now().toLocalTime()) || dark
         if (isNight == night) return
-        night = isNight
-        findViewById<View>(R.id.night).visibility = if (night) View.VISIBLE else View.GONE
+        showNight(isNight)
         // Its size is only known after the next layout
         if (night) findViewById<View>(R.id.night).post { driftNightClock() }
-        window.attributes = window.attributes.apply { screenBrightness = if (night) 0.02f else -1f }
         if (!night) main.post(slideTick)
+    }
+
+    /** The night clock over dimmed photos at a low backlight, or the normal slideshow. */
+    private fun showNight(on: Boolean) {
+        night = on
+        findViewById<View>(R.id.night).visibility = if (on) View.VISIBLE else View.GONE
+        // The night clock replaces the day clock panel and the stats
+        findViewById<View>(R.id.overlay).visibility = if (on) View.GONE else View.VISIBLE
+        if (on) hideStats()
+        window.attributes = window.attributes.apply { screenBrightness = if (on) 0.02f else -1f }
     }
 
     private fun startLightSensor() {
@@ -425,9 +434,7 @@ class HomeActivity : Activity() {
                 findViewById<View>(R.id.diagnostics).visibility = View.GONE
                 if (night) {
                     // Wake from the night clock for one slide, then go back to it
-                    night = false
-                    findViewById<View>(R.id.night).visibility = View.GONE
-                    window.attributes = window.attributes.apply { screenBrightness = -1f }
+                    showNight(false)
                     main.postDelayed({ updateNight() }, config.slideSeconds * 1000L - 500)
                 }
                 showSlide(bmp)

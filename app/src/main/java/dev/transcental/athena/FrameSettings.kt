@@ -13,7 +13,7 @@ import java.time.ZoneId
 object FrameSettings {
     /** API names, in the order diagnostics lists them. */
     val FIELDS = listOf(
-        "slideSeconds", "dashboardSeconds", "nightStart", "nightEnd", "zone", "zoneLabel", "mixAimor",
+        "slideSeconds", "nightSlideSeconds", "dashboardSeconds", "nightStart", "nightEnd", "zone", "zoneLabel", "mixAimor",
         "roomTemperature", "roomHumidity", "weather", "calendars",
     )
 
@@ -36,6 +36,7 @@ object FrameSettings {
     /** A config's value for one field, as diagnostics shows it. */
     fun show(c: Config, key: String): String = when (key) {
         "slideSeconds" -> "${c.slideSeconds}"
+        "nightSlideSeconds" -> "${c.nightSlideSeconds}"
         "dashboardSeconds" -> "${c.dashboardSeconds}"
         "nightStart" -> "${c.nightStart}"
         "nightEnd" -> "${c.nightEnd}"
@@ -50,7 +51,8 @@ object FrameSettings {
     }
 
     private fun value(key: String, raw: Any?): Any? = when (key) {
-        "slideSeconds", "dashboardSeconds" -> seconds(raw)
+        "slideSeconds", "dashboardSeconds" -> seconds(raw, 10..600)
+        "nightSlideSeconds" -> seconds(raw, 60..3600)
         "nightStart", "nightEnd" -> (raw as? String)?.let { runCatching { LocalTime.parse(it) }.getOrNull() }
         "zone" -> (raw as? String)?.takeIf { runCatching { ZoneId.of(it) }.isSuccess }
         "zoneLabel" -> (raw as? String)?.trim()?.takeIf { it.isNotEmpty() && it.length <= 16 && it.none(Char::isISOControl) }
@@ -61,11 +63,12 @@ object FrameSettings {
         else -> null
     }
 
-    private fun seconds(raw: Any?): Int? {
+    private fun seconds(raw: Any?, range: IntRange): Int? {
         val n = raw as? Number ?: return null
         val d = n.toDouble()
         if (d % 1.0 != 0.0) return null
-        return d.toInt().takeIf { it in 10..600 }
+        if (d < range.first || d > range.last) return null
+        return d.toInt()
     }
 
     /** All or nothing: one bad entry means the admin typo'd, so keep the frame's own list. */
@@ -83,6 +86,7 @@ fun Config.withOverrides(json: JSONObject): Config = withOverrides(FrameSettings
 @Suppress("UNCHECKED_CAST")
 fun Config.withOverrides(values: Map<String, Any>): Config = copy(
     slideSeconds = values["slideSeconds"] as? Int ?: slideSeconds,
+    nightSlideSeconds = values["nightSlideSeconds"] as? Int ?: nightSlideSeconds,
     dashboardSeconds = values["dashboardSeconds"] as? Int ?: dashboardSeconds,
     nightStart = values["nightStart"] as? LocalTime ?: nightStart,
     nightEnd = values["nightEnd"] as? LocalTime ?: nightEnd,

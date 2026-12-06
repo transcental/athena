@@ -24,6 +24,7 @@
   },
   "display": {
     "slideSeconds": 45,
+    "nightSlideSeconds": 300,
     "zone": "Europe/London",
     "zoneLabel": "UK",
     "nightStart": "23:00",

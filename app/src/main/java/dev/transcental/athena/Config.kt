@@ -24,6 +24,8 @@ data class Config(
     val hubUrl: String,
     val hubToken: String,
     val slideSeconds: Int,
+    /** How long each photo stays behind the night clock. */
+    val nightSlideSeconds: Int,
     val zoneId: String,
     val zoneLabel: String,
     val nightStart: LocalTime,
@@ -66,6 +68,7 @@ data class Config(
                 hubUrl = hub.optString("url").trimEnd('/'),
                 hubToken = hub.optString("token"),
                 slideSeconds = display.optInt("slideSeconds", 45).coerceIn(10, 600),
+                nightSlideSeconds = display.optInt("nightSlideSeconds", 300).coerceIn(60, 3600),
                 zoneId = display.optString("zone", "Europe/London"),
                 zoneLabel = display.optString("zoneLabel", "UK"),
                 nightStart = LocalTime.parse(display.optString("nightStart", "23:00")),
