@@ -204,24 +204,29 @@ def test_a_gone_photo_is_given_up_and_the_queue_moves_on(client, settings):
     assert states(path) == {"u1/2026_49/m1": "failed", "u1/2026_49/m2": "shown"}
 
 
-def test_many_unavailable_posts_in_a_row_are_retros_trouble(client, settings):
+def test_a_post_retro_still_lists_but_wont_serve_is_retros_trouble(client, settings):
     path = Path(settings.data_dir) / "hub.db"
-    source = FakeSource([post(n, timedelta(hours=10 - n)) for n in range(5)], image=retro.PostUnavailable("unavailable"))
+    source = FakeSource([post(1, timedelta(hours=2)), post(2, timedelta(hours=1))], image=retro.PostUnavailable("unavailable"))
     retro.queue_posts(path, asyncio.run(source.fetch()), NOW)
-    seen: set = set()
-    results = []
-    for _ in range(12):
-        try:
-            results.append(client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, seen))
-        except retro.SourceError:
-            results.append("retro")
-    # Posts are given up one by one until enough different ones fail in a row; after that it's Retro-wide
-    # trouble, so no more are lost and the worker gets an error to back off and alert on
-    assert results[:3] == [False, False, False]
-    assert results[-1] == "retro"
-    failed = sorted(k for k, v in states(path).items() if v == "failed")
-    assert failed == ["u1/2026_49/m0", "u1/2026_49/m1"]
-    assert sorted(k for k, v in states(path).items() if v == "queued") == ["u1/2026_49/m2", "u1/2026_49/m3", "u1/2026_49/m4"]
+    listed = {"u1/2026_49/m1", "u1/2026_49/m2"}
+    for _ in range(retro.MAX_ATTEMPTS + 3):
+        with pytest.raises(retro.SourceError):
+            client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, listed)
+    assert set(states(path).values()) == {"queued"}
+    # Once the next fetch no longer lists it, it's gone for real and the queue moves on
+    listed.discard("u1/2026_49/m1")
+    for _ in range(retro.MAX_ATTEMPTS):
+        assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, listed) is False
+    assert states(path) == {"u1/2026_49/m1": "failed", "u1/2026_49/m2": "queued"}
+
+
+def test_a_too_large_photo_counts_even_if_listed(client, settings):
+    path = Path(settings.data_dir) / "hub.db"
+    source = FakeSource([post(1, timedelta(hours=1))], image=retro.PostTooLarge("too large"))
+    retro.queue_posts(path, asyncio.run(source.fetch()), NOW)
+    for _ in range(retro.MAX_ATTEMPTS):
+        assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, {"u1/2026_49/m1"}) is False
+    assert states(path) == {"u1/2026_49/m1": "failed"}
 
 
 def test_retro_trouble_never_costs_a_post(client, settings):
@@ -307,6 +312,7 @@ def test_worker_alerts_once_after_repeated_failures(tmp_path, monkeypatch):
 
     monkeypatch.setattr(retro, "alert", fake_alert)
     monkeypatch.setattr(retro, "RETRY_EVERY", timedelta(0))
+    monkeypatch.setattr(retro, "ALERT_AFTER", timedelta(seconds=0.1))
     source = FakeSource()
     source.fetch_error = retro.SourceError("exit 1")
     asyncio.run(run_worker(tmp_path, source, seconds=0.3))
@@ -354,6 +360,22 @@ def test_a_stuck_child_is_killed_when_the_hub_stops():
         return time.monotonic() - started
 
     assert asyncio.run(run()) < 5
+
+
+def test_child_exit_code_for_a_too_large_photo():
+    source = retro.ChildSource("rt", asyncio.Event(), command=[sys.executable, "-c", f"import sys; sys.exit({retro.EXIT_TOO_LARGE})"])
+    with pytest.raises(retro.PostTooLarge):
+        asyncio.run(source.image("media/u1/w/m.jpg"))
+
+
+def test_worker_passes_the_latest_listing_to_delivery(tmp_path, monkeypatch):
+    # Many delivery tries within the test
+    monkeypatch.setattr(retro, "RETRY_EVERY", timedelta(0))
+    monkeypatch.setattr(retro, "DELIVER_EVERY", timedelta(0))
+    source = FakeSource([post(1, timedelta(hours=1), at=datetime.now(timezone.utc))], image=retro.PostUnavailable("unavailable"))
+    asyncio.run(run_worker(tmp_path, source, seconds=0.3))
+    # Still listed, so Retro's trouble: never given up
+    assert states(tmp_path / "hub.db") == {"u1/2026_49/m1": "queued"}
 
 
 def test_child_exit_code_for_a_gone_photo():

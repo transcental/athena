@@ -12,7 +12,7 @@ import os
 import sys
 from urllib.parse import quote
 
-from .retro import EXIT_UNAVAILABLE, MAX_IMAGE_BYTES, display_name, photo_posts
+from .retro import EXIT_TOO_LARGE, EXIT_UNAVAILABLE, MAX_IMAGE_BYTES, display_name, photo_posts
 
 
 def fetch(retro, field_filter) -> list[dict]:
@@ -42,7 +42,7 @@ def image(retro, storage_path: str) -> bytes:
         for chunk in r.iter_content(64 * 1024):
             data += chunk
             if len(data) > MAX_IMAGE_BYTES:
-                raise SystemExit(EXIT_UNAVAILABLE)
+                raise SystemExit(EXIT_TOO_LARGE)
         return bytes(data)
 
 

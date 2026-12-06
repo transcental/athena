@@ -43,17 +43,17 @@ FIRST_WINDOW = timedelta(days=3)
 STALE = timedelta(days=14)
 # Seen rows are forgotten this long after they were last fetched; a post fetched again is re-recorded, still stale
 KEEP_SEEN = timedelta(days=60)
-# The child's exit code for a photo that's gone (403/404) or too large: that post's problem, not Retro's
+# The child's exit codes for a photo Retro's storage refuses (403/404) and one that's too large
 EXIT_UNAVAILABLE = 4
-# This many different posts unavailable in a row is Retro's doing (storage rules, a renamed bucket), not theirs
-UNAVAILABLE_IN_A_ROW = 3
+EXIT_TOO_LARGE = 5
 MAX_QUEUED = 30
 MAX_ATTEMPTS = 3
 FETCH_TIMEOUT = 300
 IMAGE_TIMEOUT = 120
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_NAME = 40
-ALERT_AFTER = 2
+# Alert when fetching or delivering has kept failing this long (a deleted post can trip delivery until the next fetch)
+ALERT_AFTER = timedelta(minutes=45)
 ALERT_EVERY = timedelta(hours=12)
 
 
@@ -62,7 +62,11 @@ class SourceError(Exception):
 
 
 class PostUnavailable(ValueError):
-    """This one photo can't be had (deleted, key taken back, too large): counts toward giving up on it."""
+    """Retro's storage refused this photo. Whose problem that is depends on whether Retro still lists the post."""
+
+
+class PostTooLarge(PostUnavailable):
+    """Always this photo's problem."""
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,8 @@ class ChildSource:
                 await output
             raise SourceError("stopped" if self._stop.is_set() else "timeout")
         out, _ = output.result()
+        if proc.returncode == EXIT_TOO_LARGE:
+            raise PostTooLarge("too large")
         if proc.returncode == EXIT_UNAVAILABLE:
             raise PostUnavailable("unavailable")
         if proc.returncode != 0:
@@ -148,7 +154,7 @@ class ChildSource:
     async def image(self, storage_path: str) -> bytes:
         data = await self._run(["image", storage_path], IMAGE_TIMEOUT)
         if not data or len(data) > MAX_IMAGE_BYTES:
-            raise PostUnavailable("bad image size")
+            raise PostTooLarge("bad image size")
         return data
 
 
@@ -210,20 +216,19 @@ def is_night(frame: dict, tz: str, at: datetime) -> bool:
 
 
 async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], Awaitable[None]],
-                  unavailable: set[str] | None = None) -> bool | None:
+                  listed: set[str] | None = None) -> bool | None:
     """Hands the oldest queued photo to the frame: True if delivered, False if that photo was unusable, None if
     nothing was queued. Trouble reaching Retro or on the hub's side is raised, so the photo stays queued.
-    [unavailable] collects posts found unavailable since the last delivery, to tell one gone post from Retro-wide trouble."""
+    [listed] is every post key from the latest fetch: a post Retro still lists but won't serve points at Retro
+    (storage rules, a renamed bucket), not at the post, so it doesn't count against it."""
     row = await asyncio.to_thread(next_queued, db_path)
     if row is None:
         return None
     try:
         await ingest(await source.image(row["storage_path"]), row["friend_name"])
-    except PostUnavailable:
-        if unavailable is not None:
-            unavailable.add(row["key"])
-            if len(unavailable) >= UNAVAILABLE_IN_A_ROW:
-                raise SourceError("many posts unavailable") from None
+    except PostUnavailable as exc:
+        if listed is not None and row["key"] in listed and not isinstance(exc, PostTooLarge):
+            raise SourceError("listed post unavailable") from None
         log.warning("retro photo unavailable")
         await asyncio.to_thread(mark, db_path, row["key"], failed=True)
         return False
@@ -233,8 +238,6 @@ async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], 
         await asyncio.to_thread(mark, db_path, row["key"], failed=True)
         return False
     await asyncio.to_thread(mark, db_path, row["key"], "shown")
-    if unavailable is not None:
-        unavailable.clear()
     return True
 
 
@@ -244,34 +247,42 @@ async def worker(settings, db_path: Path, stop: asyncio.Event, ingest: Callable[
         return
     source: Source = (source_factory or ChildSource)(settings.retro_refresh_token, stop)
     next_fetch = next_delivery = 0.0
-    failures = 0
-    unavailable: set[str] = set()
+    listed: set[str] | None = None
+    # When fetching / delivering started failing; each clears on its own success
+    failing: dict[str, datetime | None] = {"fetch": None, "deliver": None}
     last_alert: datetime | None = None
     while not stop.is_set():
         mono = time.monotonic()
+        step = "fetch"
         try:
             if mono >= next_fetch:
                 next_fetch = mono + RETRY_EVERY.total_seconds()
-                queued = await asyncio.to_thread(queue_posts, db_path, await source.fetch(), now())
+                found = await source.fetch()
+                queued = await asyncio.to_thread(queue_posts, db_path, found, now())
+                listed = {post.key for post, _ in found}
                 next_fetch = mono + FETCH_EVERY.total_seconds()
+                failing["fetch"] = None
                 if queued:
                     log.info("retro: %d new photo(s) queued", queued)
-                failures = 0
+            step = "deliver"
             if mono >= next_delivery and not is_night(await asyncio.to_thread(frame_settings), settings.frame_tz, now()):
-                if await deliver(source, db_path, ingest, unavailable) is not None:
+                result = await deliver(source, db_path, ingest, listed)
+                if result is not None:
                     next_delivery = mono + DELIVER_EVERY.total_seconds()
+                # Delivered, nothing to do, or one post given up: Retro itself answered
+                failing["deliver"] = None
         except Exception as exc:
             if stop.is_set():
                 break
             # The exception text can quote Retro's responses; the type is enough to go on
-            log.warning("retro worker error: %s", type(exc).__name__)
+            log.warning("retro %s error: %s", step, type(exc).__name__)
             next_delivery = max(next_delivery, mono + RETRY_EVERY.total_seconds())
-            failures += 1
-            if failures >= ALERT_AFTER and (last_alert is None or now() - last_alert > ALERT_EVERY):
+            failing[step] = failing[step] or now()
+            if now() - failing[step] >= ALERT_AFTER and (last_alert is None or now() - last_alert > ALERT_EVERY):
                 last_alert = now()
                 await alert(settings, "athena: Retro not working",
-                            f"The hub couldn't read friends' Retro posts for a while ({type(exc).__name__}). If it keeps "
-                            "happening the Retro sign-in may have expired: whoever set it up can run scripts/retro_login.py "
-                            "again and update ATHENA_RETRO_REFRESH_TOKEN.")
+                            f"The hub has been unable to {'read' if step == 'fetch' else 'download'} friends' Retro posts "
+                            f"for a while ({type(exc).__name__}). If the Retro sign-in expired, whoever set it up can run "
+                            "scripts/retro_login.py again and update ATHENA_RETRO_REFRESH_TOKEN.")
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=tick)
