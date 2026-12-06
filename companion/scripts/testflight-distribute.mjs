@@ -94,7 +94,13 @@ console.log(`added to ${GROUP}`);
 
 const detail = await must('GET', `/v1/builds/${build.id}/buildBetaDetail`);
 if (detail.data.attributes.externalBuildState === 'READY_FOR_BETA_SUBMISSION') {
-  await must('POST', '/v1/betaAppReviewSubmissions', { data: { type: 'betaAppReviewSubmissions', relationships: { build: { data: { type: 'builds', id: build.id } } } } });
+  const sub = await api('POST', '/v1/betaAppReviewSubmissions', { data: { type: 'betaAppReviewSubmissions', relationships: { build: { data: { type: 'builds', id: build.id } } } } });
+  // Only one build per version can wait for review; the next build after that review is submitted normally
+  if (sub.json?.errors?.some((e) => e.code === 'ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW')) {
+    console.log(`::warning::build ${BUILD_NUMBER} is in ${GROUP} but not submitted: another build of this version is still in Beta App Review`);
+  } else if (sub.status >= 300) {
+    throw new Error(`POST /v1/betaAppReviewSubmissions -> ${sub.status} ${JSON.stringify(sub.json?.errors ?? sub.json)}`);
+  }
 }
 const after = await must('GET', `/v1/builds/${build.id}/buildBetaDetail`);
 console.log(`external state: ${after.data.attributes.externalBuildState}`);

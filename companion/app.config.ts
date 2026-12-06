@@ -96,6 +96,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     'expo-background-task',
     '@bacons/apple-targets',
     './plugins/with-release-signing',
+    './plugins/with-no-minify',
   ],
   experiments: { typedRoutes: false },
   extra: {
