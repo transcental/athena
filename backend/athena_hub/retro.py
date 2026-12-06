@@ -244,7 +244,8 @@ async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], 
         return False
     await asyncio.to_thread(mark, db_path, row["key"], "shown")
     if refused is not None:
-        refused.pop(row["key"], None)
+        # Retro is serving again: earlier refusals were an outage, not those posts' fault
+        refused.clear()
     return True
 
 

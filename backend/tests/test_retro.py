@@ -233,6 +233,15 @@ def test_a_listed_post_refused_for_hours_stops_holding_up_the_queue(client, sett
     assert states(path) == {"u1/2026_49/m1": "failed"}
 
 
+def test_a_delivery_clears_earlier_refusals(client, settings):
+    path = Path(settings.data_dir) / "hub.db"
+    source = FakeSource([post(1, timedelta(hours=1))])
+    retro.queue_posts(path, asyncio.run(source.fetch()), NOW)
+    refused = {"u1/2026_49/m0": NOW - timedelta(hours=7)}
+    assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, {"u1/2026_49/m1"}, refused) is True
+    assert refused == {}
+
+
 def test_a_too_large_photo_counts_even_if_listed(client, settings):
     path = Path(settings.data_dir) / "hub.db"
     source = FakeSource([post(1, timedelta(hours=1))], image=retro.PostTooLarge("too large"))
