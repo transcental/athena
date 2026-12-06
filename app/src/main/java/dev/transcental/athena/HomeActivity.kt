@@ -256,7 +256,8 @@ class HomeActivity : Activity() {
             }
             main.post {
                 preparing = false
-                if (bmp != null) showSlide(bmp, photo.place)
+                // Looked up now, not when the photo was queued, so places found since then show
+                if (bmp != null) showSlide(bmp, immich.placeOf(photo.id))
             }
         }
     }
