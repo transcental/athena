@@ -256,7 +256,7 @@ class HomeActivity : Activity() {
             }
             main.post {
                 preparing = false
-                if (bmp != null) showSlide(bmp)
+                if (bmp != null) showSlide(bmp, photo.place)
             }
         }
     }
@@ -270,7 +270,7 @@ class HomeActivity : Activity() {
     }
 
     /** Fades the new slide in over the current one, which stays opaque underneath. */
-    private fun showSlide(bmp: Bitmap) {
+    private fun showSlide(bmp: Bitmap, place: String = "") {
         // Finish any fade still running first, so front points at the visible slide
         slides[1 - front].animate().cancel()
         val back = 1 - front
@@ -284,6 +284,7 @@ class HomeActivity : Activity() {
         slidesShown++
         // Every 5th photo also shows the stats panel at the top
         if (slidesShown % 5 == 0 && !night) showStats() else hideStats()
+        showPlace(place)
         raiseLayers()
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
@@ -302,8 +303,23 @@ class HomeActivity : Activity() {
      * dashboard and captions, so a tap or a new member at night shows them (dimly) rather than through it.
      */
     private fun raiseLayers() {
-        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.night, R.id.shared, R.id.dashboard, R.id.pairing, R.id.status, R.id.diagnostics)
+        listOf(R.id.empty, R.id.place, R.id.overlay, R.id.stats, R.id.night, R.id.shared, R.id.dashboard, R.id.pairing, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
+    }
+
+    /** The place caption for the photo coming in; hidden at night and for photos without one. */
+    private fun showPlace(place: String) {
+        findViewById<TextView>(R.id.place).apply {
+            text = place
+            animate().cancel()
+            if (place.isEmpty() || night) {
+                visibility = View.GONE
+            } else {
+                visibility = View.VISIBLE
+                alpha = 0f
+                animate().alpha(0.85f).setDuration(1500).start()
+            }
+        }
     }
 
     /** Restarts the slide timer on the current interval (night or day), without changing the photo now. */
@@ -357,6 +373,11 @@ class HomeActivity : Activity() {
         findViewById<View>(R.id.night).visibility = if (on) View.VISIBLE else View.GONE
         // The night clock replaces the day clock panel and the stats
         findViewById<View>(R.id.overlay).visibility = if (on) View.GONE else View.VISIBLE
+        findViewById<TextView>(R.id.place).apply {
+            animate().cancel()
+            alpha = 0.85f
+            visibility = if (on || text.isNullOrEmpty()) View.GONE else View.VISIBLE
+        }
         if (on) hideStats()
         window.attributes = window.attributes.apply { screenBrightness = if (on) 0.02f else -1f }
     }

@@ -13,15 +13,19 @@ import java.io.File
  * Needs an API key with album.read, asset.read and asset.view.
  */
 class Immich(private val dir: File) {
-    data class Photo(val id: String, val file: File, val sha1: String = "")
+    /** [place] is where it was taken ("" if unknown); see [PhotoPlace]. */
+    data class Photo(val id: String, val file: File, val sha1: String = "", val place: String = "")
 
     private val previews = File(dir, "previews").apply { mkdirs() }
     private val indexFile = File(dir, "immich-index.json")
+    // Place names by asset id, "" for photos without one; only touched from the sync thread
+    private val placesFile = File(dir, "immich-places.json")
+    private val places: MutableMap<String, String> = loadPlaces()
     private var fingerprint = ""
     private var lastList = 0L
 
     /** Photos already on disk, in album order. Safe to call from any thread. */
-    @Volatile var photos: List<Photo> = loadIndex()
+    @Volatile var photos: List<Photo> = loadIndex().map { it.copy(place = places[it.id] ?: "") }
         private set
 
     var lastError: String? = null
@@ -53,7 +57,7 @@ class Immich(private val dir: File) {
                         failed++
                     }
                 }
-                val kept = ids.map { Photo(it, File(previews, "$it.jpg"), sums[it] ?: "") }.filter { it.file.exists() }
+                val kept = ids.map { Photo(it, File(previews, "$it.jpg"), sums[it] ?: "", places[it] ?: "") }.filter { it.file.exists() }
                 // On the very first sync everything is new; only flag arrivals after that
                 if (photos.isNotEmpty() || fingerprint.isNotEmpty()) {
                     val known = photos.map { it.id }.toSet()
@@ -62,6 +66,7 @@ class Immich(private val dir: File) {
                 // Drop previews of photos that have left the album
                 val keep = ids.toSet()
                 previews.listFiles()?.forEach { if (it.nameWithoutExtension !in keep) it.delete() }
+                if (places.keys.retainAll(keep)) savePlaces()
                 photos = kept
                 saveIndex(kept)
                 lastSync = now
@@ -73,12 +78,34 @@ class Immich(private val dir: File) {
                 fingerprint = fp
                 lastList = now
             }
+            fillPlaces(config)
             lastSync = now
             lastError = null
         } catch (e: Exception) {
             Log.w(TAG, "immich sync failed", e)
             lastError = e.message ?: e.javaClass.simpleName
         }
+    }
+
+    /**
+     * Looks up where photos were taken, a batch per sync so a big album doesn't hold up the slideshow.
+     * A failed lookup is retried next time; a photo without a place is remembered as "".
+     */
+    private fun fillPlaces(config: Config) {
+        val missing = photos.filter { it.id !in places }.take(PLACES_PER_SYNC)
+        if (missing.isEmpty()) return
+        var found = false
+        for (photo in missing) {
+            try {
+                places[photo.id] = PhotoPlace.from(getJson(config, "/api/assets/${photo.id}").optJSONObject("exifInfo"))
+                found = true
+            } catch (e: Exception) {
+                Log.w(TAG, "place for ${photo.id} failed", e)
+            }
+        }
+        if (!found) return
+        savePlaces()
+        photos = photos.map { it.copy(place = places[it.id] ?: "") }
     }
 
     /** (asset id, SHA-1 hex) for every image in the album. */
@@ -154,6 +181,19 @@ class Immich(private val dir: File) {
         emptyList()
     }
 
+    private fun loadPlaces(): MutableMap<String, String> = try {
+        val o = JSONObject(placesFile.readText())
+        o.keys().asSequence().associateWith { o.optString(it) }.toMutableMap()
+    } catch (e: Exception) {
+        HashMap()
+    }
+
+    private fun savePlaces() {
+        val tmp = File(dir, "immich-places.json.tmp")
+        tmp.writeText(JSONObject(places as Map<*, *>).toString())
+        tmp.renameTo(placesFile)
+    }
+
     private fun saveIndex(list: List<Photo>) {
         val tmp = File(dir, "immich-index.json.tmp")
         tmp.writeText(JSONArray(list.map { it.id }).toString())
@@ -162,5 +202,6 @@ class Immich(private val dir: File) {
 
     companion object {
         private const val TAG = "athena"
+        private const val PLACES_PER_SYNC = 60
     }
 }

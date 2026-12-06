@@ -31,6 +31,21 @@
         android:textSize="28sp"
         android:visibility="gone" />
 
+    <!-- Where the photo on screen was taken, when Immich knows -->
+    <TextView
+        android:id="@+id/place"
+        style="@style/Overlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_marginBottom="36dp"
+        android:layout_marginEnd="36dp"
+        android:alpha="0.85"
+        android:maxWidth="560dp"
+        android:singleLine="true"
+        android:textSize="22sp"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/overlay"
         android:layout_width="wrap_content"
