@@ -10,9 +10,20 @@ function read(name: string): string {
   return readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8');
 }
 
+/** Each job's text, keyed by job id. */
+function jobs(yml: string): Map<string, string> {
+  const body = yml.slice(yml.indexOf('\njobs:') + '\njobs:'.length);
+  const out = new Map<string, string>();
+  for (const block of body.split(/\n(?=  [\w-]+:\n)/)) {
+    const id = block.match(/^ {2}([\w-]+):/)?.[1];
+    if (id) out.set(id, block);
+  }
+  return out;
+}
+
 /** Job-level env of the `build` job, and its steps as text blocks. */
 function parse(yml: string): { jobEnv: string; steps: string[] } {
-  const build = yml.slice(yml.indexOf('\n  build:'));
+  const build = jobs(yml).get('build') ?? '';
   const stepsAt = build.indexOf('\n    steps:');
   const envAt = build.indexOf('\n    env:');
   const jobEnv = envAt >= 0 && envAt < stepsAt ? build.slice(envAt, stepsAt) : '';
@@ -33,6 +44,14 @@ for (const name of ['companion-android.yml', 'companion-ios.yml']) {
       if (!REAL.test(step)) continue;
       const first = step.split('\n')[0];
       assert.ok(GATED.test(step), `step "${first}" uses a release secret without checking steps.mode.outputs.release`);
+    }
+  });
+
+  test(`${name}: other jobs touch release secrets only after a release build`, () => {
+    for (const [id, job] of jobs(read(name))) {
+      if (id === 'build' || !REAL.test(job)) continue;
+      assert.match(job, /\n {4}needs: build\n/, `job "${id}" uses a release secret but doesn't depend on build`);
+      assert.match(job, /\n {4}if: needs\.build\.outputs\.release == 'true'\n/, `job "${id}" uses a release secret without checking the build's release output`);
     }
   });
 
