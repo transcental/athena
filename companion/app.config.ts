@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+
 import type { ConfigContext, ExpoConfig } from 'expo/config';
 
 import pkg from './package.json';
@@ -14,6 +17,10 @@ const BUNDLE_ID = process.env.ATHENA_BUNDLE_ID ?? 'dev.transcental.athena';
 const APP_GROUP = `group.${BUNDLE_ID}`;
 const KEYCHAIN_GROUP = `${BUNDLE_ID}.shared`;
 
+// The public half of the key CI signs updates with (README, "Over-the-air updates"). Without it the app
+// takes no updates at all: an unsigned update would let whoever controls the hub run code in the app.
+const UPDATES_CERT = './certs/updates.pem';
+
 function apiHost(url: string): string | null {
   if (!url) return null;
   try {
@@ -23,7 +30,21 @@ function apiHost(url: string): string | null {
   }
 }
 
-export default ({ config }: ConfigContext): ExpoConfig => ({
+function updates(projectRoot: string): ExpoConfig['updates'] {
+  if (!API || !existsSync(join(projectRoot, UPDATES_CERT))) return { enabled: false };
+  return {
+    // Test builds have the placeholder URL: the check fails quietly and the built-in JS runs
+    url: `${API}/v1/updates/manifest`,
+    enabled: true,
+    checkAutomatically: 'ON_LOAD',
+    // Never wait for the network at launch; a downloaded update is applied by lib/otaUpdates.ts
+    fallbackToCacheTimeout: 0,
+    codeSigningCertificate: UPDATES_CERT,
+    codeSigningMetadata: { keyid: 'main', alg: 'rsa-v1_5-sha256' },
+  };
+}
+
+export default ({ config, projectRoot }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'athena',
   slug: 'athena-companion',
@@ -33,6 +54,10 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   orientation: 'portrait',
   icon: './assets/icon.png',
   userInterfaceStyle: 'automatic',
+  // Any native change gives a new runtime version, so an update only reaches binaries built from the same
+  // native code. The fingerprint covers the whole public config (hub URL, team ID) but not the build number.
+  runtimeVersion: { policy: 'fingerprint' },
+  updates: updates(projectRoot),
   ios: {
     bundleIdentifier: BUNDLE_ID,
     buildNumber: String(BUILD),
@@ -96,6 +121,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     ],
     ['expo-secure-store', { faceIDPermission: false, configureAndroidBackup: false }],
     'expo-background-task',
+    'expo-updates',
     '@bacons/apple-targets',
     './plugins/with-release-signing',
     './plugins/with-no-minify',

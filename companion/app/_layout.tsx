@@ -7,6 +7,7 @@ import { BelowBanner, UpdateBanner, useStoreUpdate } from '../components/UpdateB
 import { Body, Screen, Title } from '../components/ui';
 import { syncCalendars } from '../lib/calendar';
 import { API_BASE } from '../lib/config';
+import { useOtaUpdates } from '../lib/otaUpdates';
 import { cleanShareOutbox } from '../lib/outbox';
 import { loadSession, useSession } from '../lib/session';
 import { processQueue } from '../lib/uploads';
@@ -22,6 +23,8 @@ export default function RootLayout() {
   const session = useSession();
   const paired = session.status === 'paired';
   const update = useStoreUpdate();
+  // Before pairing too: an update can fix pairing itself
+  useOtaUpdates();
 
   useEffect(() => {
     void loadSession();

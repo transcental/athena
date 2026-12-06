@@ -11,7 +11,7 @@ TypeScript, expo-router. It talks only to athena-hub ([`backend/API.md`](../back
 | Photos | "Send photos" from the picker, a retry queue, and your recent photos (`GET /v1/me/photos`). Long-press a photo to hide it from the frame. |
 | Calendars | Pick device calendars, each "Busy only" (default) or "Titles". The next 7 days go to `PUT /v1/me/calendar-snapshot` when the app opens, when you change something, and from a background task when the OS allows. Locations, notes and guests never leave the phone. |
 | Feedback | Text, a category and an optional screenshot (`POST /v1/feedback`), and the status of what you've sent (`GET /v1/me/feedback`). |
-| Settings | Your name and the phone's name (`PATCH /v1/me`), and unpair (`DELETE /v1/me`). |
+| Settings | Your name and the phone's name (`PATCH /v1/me`), and unpair (`DELETE /v1/me`). The footer shows the version, build number and running update (`built-in` or the first 8 characters of its id). |
 | Share (Android) | The app is a share target for one or many images. |
 
 On iOS a native **share extension** (`targets/share/`) uploads shared photos by itself; the app isn't opened.
@@ -107,8 +107,8 @@ newest 19.3.x, which wants a newer `react` than SDK 58 ships.
 
 ## Builds and distribution (GitHub Actions)
 
-Both workflows run on pushes and pull requests that touch `companion/**`, so every change is checked. Only a push
-to `main` or a manual run, with the secrets set, makes a real build (real hub URL, signed); everything else is a
+Both build workflows run on pushes and pull requests that touch `companion/**`, so every change is checked. Only a
+push to `main` or a manual run, with the secrets set, makes a real build (real hub URL, signed); everything else is a
 test build with the placeholder URL `https://athena.example.com`. The repo is public, so real builds are never
 uploaded as workflow artifacts.
 
@@ -122,6 +122,9 @@ uploaded as workflow artifacts.
   archives a signed build and uploads it to **TestFlight**; a second job (Linux) waits for Apple to process it, adds
   it to the external tester group and submits it for Beta App Review (`scripts/testflight-distribute.mjs`). Otherwise
   it compiles an unsigned simulator build with the placeholder URL and uploads nothing.
+- **`.github/workflows/companion-ota.yml`** (Ubuntu): on a push to `main` touching `companion/**`, or a manual run,
+  with the update secrets set and `certs/updates.pem` committed: install, typecheck, tests, `expo export`, then
+  publishes an over-the-air update for each platform (see below). Never runs for pull requests.
 
 ### Secrets (Settings → Secrets and variables → Actions)
 
@@ -137,6 +140,8 @@ uploaded as workflow artifacts.
 | `ASC_KEY_ID` | iOS | App Store Connect API key ID. |
 | `ASC_ISSUER_ID` | iOS | The key's issuer ID. |
 | `ASC_KEY_P8` | iOS | Contents of the `AuthKey_<id>.p8` file. |
+| `ATHENA_UPDATES_PRIVATE_KEY` | OTA | The PEM private key that signs updates (below). |
+| `ATHENA_UPDATES_TOKEN` | OTA | The raw token of the hub's `publisher` client (scope `updates:publish`), created through `ATHENA_BOOTSTRAP_CLIENTS` like the other clients. |
 
 Optional variable `PLAY_RELEASE_STATUS`: `draft` (default) or `completed`. Play accepts only drafts until the app's
 first release has been rolled out by hand in Play Console.
@@ -148,6 +153,56 @@ keytool -genkeypair -v -keystore upload.jks -alias upload -keyalg RSA -keysize 4
 ```
 
 Keep it (and its passwords) in the password manager; Play App Signing holds the real signing key.
+
+### Over-the-air updates
+
+JS and asset changes reach phones without a store build, through expo-updates talking to athena-hub (protocol
+and endpoints in [`backend/API.md`](../backend/API.md); no EAS). Native code still goes through TestFlight and
+Play (on Android the Play In-App Updates banner covers that).
+
+- **Runtime version.** `runtimeVersion: { policy: 'fingerprint' }`: a hash of the native code and the public app
+  config (hub URL and team ID included, build number not). An update only reaches binaries with the same
+  fingerprint, so JS never runs on a binary it wasn't built for. A commit that changes native code publishes for a
+  fingerprint no installed app has; phones get it with the next store build. That's also why `companion-ota.yml`
+  gives each platform exactly the env its store workflow has (`APPLE_TEAM_ID` for iOS only).
+- **Signing.** CI signs each manifest (RSA, SHA-256) with `ATHENA_UPDATES_PRIVATE_KEY`; the app checks it against
+  `certs/updates.pem`, which is built in. The manifest holds every file's hash, so the files are covered too. The
+  hub stores and serves updates but can't make one the app would accept. A build without `certs/updates.pem`, or
+  without a hub URL, has updates turned off (`app.config.ts`).
+- **On the phone** (`lib/otaUpdates.ts`): at launch and when the app comes to the front (at most every 15 minutes)
+  it asks the hub and downloads a new update in the background. The update is applied the next time the app goes
+  to the background, never while it's in use; an upload cut off by that is retried from the queue as usual. Dev
+  builds and the test builds' placeholder hub do nothing visible. If an update crashes at launch, expo-updates goes
+  back to the previous one. Updates can't be withdrawn: publish a newer one.
+- **Publishing** (`scripts/publish-update.mjs`, no dependencies): after
+  `npx expo export --platform android --platform ios --output-dir dist`, it resolves each platform's runtime
+  version, builds the manifest (with the public app config, which the app reads its hub URL from when running an
+  update), signs it, checks the signature against `certs/updates.pem`, uploads the files the hub doesn't have yet
+  and then the manifest. By hand, from `companion/` with the store build's env:
+
+  ```sh
+  export EXPO_PUBLIC_ATHENA_API=https://athena.example.com   # your hub
+  export ATHENA_UPDATES_TOKEN=… ATHENA_UPDATES_PRIVATE_KEY="$(cat ~/.config/athena/updates-private-key.pem)"
+  npx expo export --platform android --platform ios --output-dir dist
+  node scripts/publish-update.mjs --platform android
+  APPLE_TEAM_ID=… node scripts/publish-update.mjs --platform ios
+  ```
+
+Make the signing key once (keep the private key outside the repo; `*-key.pem` and `keys/` are gitignored anyway):
+
+```sh
+cd companion
+npx expo-updates codesigning:generate --key-output-directory ~/.config/athena/updates-keys \
+  --certificate-output-directory certs --certificate-validity-duration-years 10 --certificate-common-name athena
+mv certs/certificate.pem certs/updates.pem
+mv ~/.config/athena/updates-keys/private-key.pem ~/.config/athena/updates-private-key.pem
+chmod 600 ~/.config/athena/updates-private-key.pem
+gh secret set ATHENA_UPDATES_PRIVATE_KEY < ~/.config/athena/updates-private-key.pem
+```
+
+Commit `certs/updates.pem` and keep the private key in the password manager too. The certificate is built into the
+app, so after replacing it, apps installed earlier reject every new update (they stay on what they have, nothing
+breaks) until they get a store build with the new one.
 
 ### One-time setup
 
@@ -191,5 +246,8 @@ These can't be tested in CI:
   uploads at a time from it while it is open. Queued photos in the app survive installing a new TestFlight build.
 - Android: sharing one and several photos from Google Photos and the camera app, cold start and while the app is
   open.
+- Updates: after publishing, a phone on the matching store build shows the new update id in Settings after going
+  to the background and back. If it never does, compare the runtime version in the companion-ota log with
+  `npx expo-updates runtimeversion:resolve --platform <p>` run with that store build's env.
 - Calendars: recurring events come back expanded; all-day events land on the right day on both platforms; the
   background task runs at some point overnight.

@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 // The repo is public: a build with the real hub URL (secrets.ATHENA_API_URL) or the upload key must never be
-// published as an artifact, and real builds run only on main or by hand. Text checks, since there's no YAML
-// parser here; actionlint covers the syntax.
+// published as an artifact, and real builds and over-the-air updates happen only on main or by hand. Text checks,
+// since there's no YAML parser here; actionlint covers the syntax.
 
 function read(name: string): string {
   return readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8');
@@ -21,9 +21,9 @@ function jobs(yml: string): Map<string, string> {
   return out;
 }
 
-/** Job-level env of the `build` job, and its steps as text blocks. */
-function parse(yml: string): { jobEnv: string; steps: string[] } {
-  const build = jobs(yml).get('build') ?? '';
+/** Job-level env of a job (default `build`), and its steps as text blocks. */
+function parse(yml: string, job = 'build'): { jobEnv: string; steps: string[] } {
+  const build = jobs(yml).get(job) ?? '';
   const stepsAt = build.indexOf('\n    steps:');
   const envAt = build.indexOf('\n    env:');
   const jobEnv = envAt >= 0 && envAt < stepsAt ? build.slice(envAt, stepsAt) : '';
@@ -76,4 +76,39 @@ test('companion-android.yml: Play gets the bundle straight from the build output
   assert.ok(play, 'has the Play upload step in the build job');
   assert.match(play, GATED);
   assert.match(play, /releaseFiles: companion\/android\/app\/build\/outputs\/bundle\/release\/\*\.aab/);
+});
+
+// companion-ota.yml signs and publishes updates: one job, and every step that sees a secret is gated
+const OTA_SECRETS = /secrets\.(ATHENA_API_URL|ATHENA_UPDATES_\w+|APPLE_TEAM_ID)\b(?!\s*!=\s*'')/;
+const PUBLISH = /\n {8}if: steps\.mode\.outputs\.publish == 'true'/;
+
+test('companion-ota.yml: the hub URL and update keys are used only by publishing steps', () => {
+  const yml = read('companion-ota.yml');
+  assert.deepEqual([...jobs(yml).keys()], ['ota']);
+  assert.ok(!OTA_SECRETS.test(yml.slice(0, yml.indexOf('\njobs:'))), 'no secrets in workflow-level env');
+  const { jobEnv, steps } = parse(yml, 'ota');
+  assert.ok(steps.length >= 5, 'found the steps');
+  assert.ok(!OTA_SECRETS.test(jobEnv), 'job-level env must not carry secrets');
+  for (const step of steps) {
+    if (!OTA_SECRETS.test(step)) continue;
+    assert.match(step, PUBLISH, `step "${step.split('\n')[0]}" uses a secret without checking steps.mode.outputs.publish`);
+  }
+});
+
+test('companion-ota.yml: publishes only on main or a manual run, never for pull requests', () => {
+  const yml = read('companion-ota.yml');
+  assert.ok(!/\n {2}pull_request/.test(yml.slice(0, yml.indexOf('\njobs:'))), 'no pull_request trigger');
+  const mode = parse(yml, 'ota').steps.find((s) => s.includes('id: mode'));
+  assert.ok(mode, 'has a "Decide whether to publish" step');
+  assert.match(mode, /github\.event_name == 'workflow_dispatch' \|\| \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)/);
+});
+
+test('companion-ota.yml: no artifacts', () => {
+  assert.ok(!/actions\/(upload|download)-artifact/.test(read('companion-ota.yml')));
+});
+
+test('companion-ota.yml: only the iOS publish gets the Apple team ID (it is part of the fingerprint)', () => {
+  const steps = parse(read('companion-ota.yml'), 'ota').steps.filter((s) => /secrets\.APPLE_TEAM_ID\b(?!\s*!=)/.test(s));
+  assert.equal(steps.length, 1);
+  assert.match(steps[0]!, /--platform ios/);
 });

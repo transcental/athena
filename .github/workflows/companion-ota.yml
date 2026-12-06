@@ -1,0 +1,104 @@
+# Publishes the companion app's JS and assets to athena-hub as an over-the-air update (companion/README.md,
+# "Over-the-air updates") on every push to main that touches companion/, and on a manual run. The update is signed
+# here with ATHENA_UPDATES_PRIVATE_KEY and goes straight to the hub; nothing is kept as an artifact (the export has
+# the real hub URL in it, and the repo is public).
+#
+# The runtime version is a fingerprint of the native code and the public app config, so every step that resolves
+# it gets exactly the env the store build of that platform has: the real hub URL for both, APPLE_TEAM_ID for iOS
+# only (companion-android.yml doesn't set it). A commit that changes native code publishes for a runtime version no
+# installed app has yet; phones pick it up once they have the store build made from the same code.
+name: companion-ota
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'companion/**'
+      - '.github/workflows/companion-ota.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One publish at a time, oldest first, so the newest commit's update is the one the hub serves last
+concurrency:
+  group: companion-ota
+  cancel-in-progress: false
+
+jobs:
+  ota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide whether to publish
+        id: mode
+        working-directory: .
+        env:
+          READY: >-
+            ${{ secrets.ATHENA_API_URL != '' && secrets.ATHENA_UPDATES_PRIVATE_KEY != ''
+            && secrets.ATHENA_UPDATES_TOKEN != '' }}
+          HAS_TEAM: ${{ secrets.APPLE_TEAM_ID != '' }}
+          WANTED: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        run: |
+          if [ "$WANTED" != true ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$READY" != true ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Update secrets missing (ATHENA_API_URL, ATHENA_UPDATES_PRIVATE_KEY, ATHENA_UPDATES_TOKEN): not publishing."
+          elif [ ! -f companion/certs/updates.pem ]; then
+            # Apps built without the certificate take no updates (app.config.ts)
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::companion/certs/updates.pem is not committed yet: not publishing."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            # iOS store builds need the team ID, and it is part of the iOS fingerprint
+            echo "ios=$HAS_TEAM" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.mode.outputs.publish == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: companion/package-lock.json
+
+      - name: Install
+        if: steps.mode.outputs.publish == 'true'
+        run: npm ci
+
+      # The store workflows check the same commit in parallel; don't ship JS that fails them in the meantime
+      - name: Typecheck and test
+        if: steps.mode.outputs.publish == 'true'
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Export
+        if: steps.mode.outputs.publish == 'true'
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ secrets.ATHENA_API_URL }}
+        run: npx expo export --platform android --platform ios --output-dir dist
+
+      - name: Publish for Android
+        if: steps.mode.outputs.publish == 'true'
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ secrets.ATHENA_API_URL }}
+          ATHENA_UPDATES_TOKEN: ${{ secrets.ATHENA_UPDATES_TOKEN }}
+          ATHENA_UPDATES_PRIVATE_KEY: ${{ secrets.ATHENA_UPDATES_PRIVATE_KEY }}
+        run: node scripts/publish-update.mjs --platform android
+
+      - name: Publish for iOS
+        if: steps.mode.outputs.publish == 'true' && steps.mode.outputs.ios == 'true'
+        env:
+          EXPO_PUBLIC_ATHENA_API: ${{ secrets.ATHENA_API_URL }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ATHENA_UPDATES_TOKEN: ${{ secrets.ATHENA_UPDATES_TOKEN }}
+          ATHENA_UPDATES_PRIVATE_KEY: ${{ secrets.ATHENA_UPDATES_PRIVATE_KEY }}
+        run: node scripts/publish-update.mjs --platform ios

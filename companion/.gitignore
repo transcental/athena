@@ -39,3 +39,8 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Update signing: only the certificate is committed, never the private key (README, "Over-the-air updates")
+!certs/updates.pem
+keys/
+*-key.pem

@@ -6,6 +6,7 @@ import { Alert } from 'react-native';
 import { Body, Button, Card, ErrorText, Field, Screen, Title } from '../../components/ui';
 import { ApiError, api, describeError } from '../../lib/api';
 import { API_HOST } from '../../lib/config';
+import { RUNNING_UPDATE } from '../../lib/otaUpdates';
 import { signOut, updateMe, useSession } from '../../lib/session';
 
 export default function Settings() {
@@ -103,7 +104,7 @@ export default function Settings() {
       </Card>
 
       <Body muted style={{ textAlign: 'center' }}>
-        athena {Application.nativeApplicationVersion ?? '?'} ({Application.nativeBuildVersion ?? '?'})
+        athena {Application.nativeApplicationVersion ?? '?'} ({Application.nativeBuildVersion ?? '?'}) · {RUNNING_UPDATE}
       </Body>
     </Screen>
   );
