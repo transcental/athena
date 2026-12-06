@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -28,6 +29,9 @@ async def worker(settings, db_path: Path, stop: asyncio.Event) -> None:
                 await upload_pending(settings, db_path, stop=stop)
             last_alert = await maybe_alert(settings, db_path, last_alert)
             cleanup(settings, db_path)
+        except sqlite3.OperationalError as exc:
+            # "database is locked", "disk I/O error" and the like: the message says which, and holds nothing secret
+            log.warning("immich worker error: OperationalError: %s", str(exc)[:200])
         except Exception as exc:
             log.warning("immich worker error: %s", type(exc).__name__)
         try:

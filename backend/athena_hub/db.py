@@ -81,6 +81,18 @@ MIGRATIONS = [
         type TEXT NOT NULL, name TEXT, at TEXT NOT NULL
     );
     """,
+    # Over-the-air updates for the companion app. Assets are content-addressed files under <data>/updates/<key>;
+    # an update is a manifest built and signed by CI, stored byte for byte because the signature covers those bytes.
+    """
+    CREATE TABLE update_assets (
+        key TEXT PRIMARY KEY, content_type TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE TABLE updates (
+        id TEXT PRIMARY KEY, platform TEXT NOT NULL CHECK (platform IN ('android','ios')), runtime_version TEXT NOT NULL,
+        manifest TEXT NOT NULL, signature TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE INDEX updates_latest ON updates (platform, runtime_version, created_at);
+    """,
 ]
 
 

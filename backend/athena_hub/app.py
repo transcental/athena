@@ -1,5 +1,6 @@
 """HTTP API for phones, browsers, visitors, the frame, the Quick Share receiver and the feedback agent."""
 import asyncio
+import base64
 import hashlib
 import ipaddress
 import json
@@ -13,6 +14,7 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
@@ -37,6 +39,17 @@ PAGE_HEADERS = {
                                " script-src 'self'; frame-ancestors 'none'",
     "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
 ASSET_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+# Over-the-air update files are content-addressed, so they never change. They are served from the hub's own origin,
+# so whatever type CI gave them they must never run as a page here.
+UPDATE_FILE_HEADERS = {"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
+                       "Content-Security-Policy": "default-src 'none'; sandbox"}
+# Sent with every manifest response, update or not (Expo Updates protocol v1)
+EXPO_HEADERS = {"expo-protocol-version": "1", "expo-sfv-version": "0", "cache-control": "private, max-age=0"}
+UPDATE_KEY_RE = re.compile(r"[0-9a-f]{64}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+# The expo-signature header value CI computes. It goes back out verbatim as a part header, so no stray quotes or newlines.
+SIGNATURE_RE = re.compile(r'sig="[A-Za-z0-9+/]+={0,2}", keyid="[A-Za-z0-9._-]{1,64}", alg="rsa-v1_5-sha256"')
+CONTENT_TYPE_RE = re.compile(r"[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*(; ?charset=[a-z0-9_-]+)?", re.I)
 
 
 class Redact(logging.Filter):
@@ -52,8 +65,18 @@ class Redact(logging.Filter):
 # Uploads from one client queue for their turn; past this many waiting, more are turned away at once
 MAX_WAITING_UPLOADS = 8
 # Request body caps, enforced before routing (so before auth and before anything is parsed)
-BODY_CAPS = {"/v1/photos": 41 * 1024 * 1024, "/v1/feedback": 6 * 1024 * 1024, "/v1/me/calendar-snapshot": 512 * 1024}
+BODY_CAPS = {"/v1/photos": 41 * 1024 * 1024, "/v1/feedback": 6 * 1024 * 1024, "/v1/me/calendar-snapshot": 512 * 1024,
+             "/v1/updates": 1024 * 1024}
+# Routes with a parameter in the path: (method, path, cap)
+PATTERN_BODY_CAPS = [("PUT", re.compile(r"/v1/updates/assets/[0-9a-f]{64}"), 50 * 1024 * 1024)]
 DEFAULT_BODY_CAP = 64 * 1024
+
+
+def body_cap(method: str, path: str) -> int:
+    for cap_method, pattern, cap in PATTERN_BODY_CAPS:
+        if method == cap_method and pattern.fullmatch(path):
+            return cap
+    return BODY_CAPS.get(path, DEFAULT_BODY_CAP)
 
 
 class BodyCap:
@@ -65,7 +88,7 @@ class BodyCap:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        cap = BODY_CAPS.get(scope["path"], DEFAULT_BODY_CAP)
+        cap = body_cap(scope["method"], scope["path"])
         length = dict(scope.get("headers") or []).get(b"content-length")
         if length is not None and (not length.isdigit() or int(length) > cap):
             return await self._reject(send)
@@ -167,6 +190,13 @@ class CredentialRequest(BaseModel):
     credential: dict
 
 
+class PublishUpdate(BaseModel):
+    platform: str = Field(pattern="^(android|ios)$")
+    runtimeVersion: str = Field(min_length=1, max_length=200)
+    manifest: str = Field(min_length=2, max_length=512 * 1024)
+    signature: str = Field(max_length=4096)
+
+
 class FeedbackStatus(BaseModel):
     status: str = Field(pattern="^(triaged|building|shipped|declined)$")
     note: str | None = Field(default=None, max_length=300)
@@ -213,7 +243,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or from_env()
     data = Path(settings.data_dir)
     db_path = data / "hub.db"
-    dirs = {name: data / name for name in ("tmp", "originals", "display", "feedback")}
+    dirs = {name: data / name for name in ("tmp", "originals", "display", "feedback", "updates")}
 
     inbox_cond = asyncio.Condition()
     long_polls: dict[str, asyncio.Event] = {}
@@ -227,6 +257,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     sending_feedback: set[str] = set()
     # Passkey login options need no auth, and each one is a challenge we hold for five minutes
     login_options_by_ip = WindowLimit(20, 300)
+    # Update checks and update files need no auth either. A phone checks on launch and downloads only what changed.
+    update_checks_by_ip = WindowLimit(60, 60)
+    update_files_by_ip = WindowLimit(300, 3600)
     stop = asyncio.Event()
 
     @asynccontextmanager
@@ -802,6 +835,97 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             sending_feedback.discard(client["id"])
 
+    # ---- Over-the-air updates for the companion app ---------------------------------
+
+    @app.put("/v1/updates/assets/{key}", status_code=201)
+    async def put_update_file(key: str, request: Request, response: Response, client=Depends(require("updates:publish"))):
+        """One file of an update, named by the hex SHA-256 of its bytes. Sending a file the hub already has is a no-op."""
+        if not UPDATE_KEY_RE.fullmatch(key):
+            raise HTTPException(400, "bad_key")
+        content_type = request.headers.get("content-type") or "application/octet-stream"
+        if len(content_type) > 100 or not CONTENT_TYPE_RE.fullmatch(content_type):
+            raise HTTPException(400, "bad_content_type")
+        path = dirs["updates"] / key
+        with db.closing(conn()) as c:
+            if c.execute("SELECT 1 FROM update_assets WHERE key = ?", (key,)).fetchone() and path.exists():
+                response.status_code = 200
+                return {"key": key}
+        if shutil.disk_usage(data).free < settings.min_free_bytes:
+            raise HTTPException(507, "low_disk")
+        tmp = dirs["tmp"] / secrets.token_hex(8)
+        try:
+            digest, size = hashlib.sha256(), 0
+            with tmp.open("wb") as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > settings.max_update_asset_bytes:
+                        raise HTTPException(413, "too_large")
+                    digest.update(chunk)
+                    f.write(chunk)
+            if digest.hexdigest() != key:
+                raise HTTPException(400, "hash_mismatch")
+            # Two uploads of one key carry the same bytes, so it doesn't matter whose rename lands last
+            tmp.rename(path)
+            with db.closing(conn()) as c, db.transaction(c):
+                added = c.execute("INSERT INTO update_assets (key, content_type, size, created_at) VALUES (?,?,?,?)"
+                                  " ON CONFLICT (key) DO NOTHING", (key, content_type, size, auth.iso(auth.now()))).rowcount == 1
+                if added:
+                    auth.audit(c, client["id"], "update_asset", key)
+        finally:
+            tmp.unlink(missing_ok=True)
+        response.status_code = 201 if added else 200
+        return {"key": key}
+
+    @app.post("/v1/updates", status_code=201)
+    def publish_update(body: PublishUpdate, client=Depends(require("updates:publish"))):
+        """Stores a manifest CI built and signed. The hub never signs or changes it; the app checks the signature."""
+        if len(body.signature) > 2048 or not SIGNATURE_RE.fullmatch(body.signature):
+            raise HTTPException(400, "bad_signature")
+        update_id, keys = check_manifest(body.manifest, body.runtimeVersion)
+        with db.closing(conn()) as c, db.transaction(c):
+            for key in keys:
+                if c.execute("SELECT 1 FROM update_assets WHERE key = ?", (key,)).fetchone() is None or not (dirs["updates"] / key).exists():
+                    raise HTTPException(400, "unknown_asset")
+            try:
+                c.execute("INSERT INTO updates (id, platform, runtime_version, manifest, signature, created_at) VALUES (?,?,?,?,?,?)",
+                          (update_id, body.platform, body.runtimeVersion, body.manifest, body.signature, auth.iso(auth.now())))
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, "already_published")
+            auth.audit(c, client["id"], "update_publish", update_id)
+        return {"id": update_id}
+
+    @app.get("/v1/updates/manifest")
+    def update_manifest(request: Request):
+        """What expo-updates asks for on launch. No auth: the app checks before it is paired."""
+        if not update_checks_by_ip.hit(ip_key(request)):
+            raise HTTPException(429, "rate_limited", headers={"Retry-After": "60"})
+        platform = request.headers.get("expo-platform") or request.query_params.get("platform")
+        runtime = request.headers.get("expo-runtime-version") or request.query_params.get("runtime-version")
+        if platform not in ("android", "ios"):
+            raise HTTPException(400, "bad_platform")
+        if not runtime or len(runtime) > 200:
+            raise HTTPException(400, "bad_runtime_version")
+        with db.closing(conn()) as c:
+            # created_at is to the second, so two quick publishes can tie; rowid keeps them in publish order
+            row = c.execute("SELECT manifest, signature FROM updates WHERE platform = ? AND runtime_version = ?"
+                            " ORDER BY created_at DESC, rowid DESC LIMIT 1", (platform, runtime)).fetchone()
+        if row is None:
+            return Response(status_code=204, headers=EXPO_HEADERS)
+        content, boundary = update_multipart(row["manifest"], row["signature"])
+        return Response(content, media_type=f"multipart/mixed; boundary={boundary}", headers=EXPO_HEADERS)
+
+    @app.get("/v1/updates/assets/{key}")
+    def update_file(key: str, request: Request):
+        if not update_files_by_ip.hit(ip_key(request)):
+            raise HTTPException(429, "rate_limited", headers={"Retry-After": "60"})
+        row = None
+        if UPDATE_KEY_RE.fullmatch(key):
+            with db.closing(conn()) as c:
+                row = c.execute("SELECT content_type FROM update_assets WHERE key = ?", (key,)).fetchone()
+        if row is None or not (dirs["updates"] / key).exists():
+            raise HTTPException(404, "not_found")
+        return FileResponse(dirs["updates"] / key, media_type=row["content_type"], headers=UPDATE_FILE_HEADERS)
+
     # ---- Admin (an admin person's phone or browser) ---------------------------------
 
     @app.get("/v1/admin/clients")
@@ -996,6 +1120,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=204)
 
     return app
+
+
+def check_manifest(manifest: str, runtime_version: str) -> tuple[str, list[str]]:
+    """Checks the shape of a manifest CI published. Returns its update id and the keys of its files, launch asset first."""
+    try:
+        m = json.loads(manifest)
+        manifest.encode()  # served as UTF-8: a lone surrogate would otherwise only fail on a phone's request
+    except (ValueError, UnicodeEncodeError):
+        raise HTTPException(400, "bad_manifest")
+    if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not UUID_RE.fullmatch(m["id"]):
+        raise HTTPException(400, "bad_manifest")
+    try:
+        parse_instant(m["createdAt"])
+    except (KeyError, AttributeError, ValueError, HTTPException):
+        raise HTTPException(400, "bad_manifest")
+    if m.get("runtimeVersion") != runtime_version:
+        raise HTTPException(400, "runtime_mismatch")
+    if not isinstance(m.get("launchAsset"), dict) or not isinstance(m.get("assets"), list):
+        raise HTTPException(400, "bad_manifest")
+    keys = []
+    for asset in [m["launchAsset"], *m["assets"]]:
+        key = asset.get("key") if isinstance(asset, dict) else None
+        if not isinstance(key, str) or not UPDATE_KEY_RE.fullmatch(key):
+            raise HTTPException(400, "bad_manifest")
+        # The app checks each downloaded file against `hash`: the same SHA-256 as the key, as base64url without padding
+        if asset.get("hash") != base64.urlsafe_b64encode(bytes.fromhex(key)).rstrip(b"=").decode():
+            raise HTTPException(400, "bad_asset_hash")
+        url = asset.get("url")
+        if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https") or not url.endswith(f"/v1/updates/assets/{key}"):
+            raise HTTPException(400, "bad_asset_url")
+        keys.append(key)
+    return m["id"].lower(), keys
+
+
+def update_multipart(manifest: str, signature: str) -> tuple[bytes, str]:
+    """The body of an update response: the manifest exactly as published (the signature covers those bytes), then the
+    extensions. Returns (body, boundary)."""
+    boundary = secrets.token_hex(16)
+    head = (f"--{boundary}\r\ncontent-disposition: form-data; name=\"manifest\"\r\n"
+            f"content-type: application/json; charset=utf-8\r\nexpo-signature: {signature}\r\n\r\n")
+    tail = (f"\r\n--{boundary}\r\ncontent-disposition: form-data; name=\"extensions\"\r\ncontent-type: application/json\r\n\r\n"
+            f"{{\"assetRequestHeaders\":{{}}}}\r\n--{boundary}--\r\n")
+    return head.encode() + manifest.encode() + tail.encode(), boundary
 
 
 def parse_instant(value: str) -> datetime:

@@ -13,6 +13,11 @@ Base URL: the hub's public URL (`ATHENA_PUBLIC_URL`). All bodies are JSON unless
 | Frame | `Authorization: Bearer ath_frame_…` | `inbox:read`, `inbox:hide`, `agenda:read`, `pairing:create`, `settings:read` |
 | Quick Share receiver | `Authorization: Bearer ath_receiver_…` | `photos:upload` |
 | Feedback agent | `Authorization: Bearer ath_agent_…` | `feedback:read`, `feedback:ack`, `feedback:status` |
+| Update publisher (CI) | `Authorization: Bearer ath_publisher_…` | `updates:publish` |
+
+Frame, receiver, agent and publisher clients are created at startup from token hashes in `ATHENA_BOOTSTRAP_CLIENTS`
+(JSON list of `{"kind", "name", "sha256"}`); the admin CLI can also mint frame, receiver and agent tokens.
+A token that is valid but lacks the route's scope gets 401 `unauthorized`, the same as no token.
 
 **Admins** are people listed in `ATHENA_ADMIN_PERSONS` (comma-separated person ids). Admin is a property of the
 person, so all of that person's phones and browsers are admins. Person ids are handed out in pairing order, so the hub
@@ -90,6 +95,46 @@ Frame settings object (every field optional; missing = keep the frame's own conf
 
 Entity ids must be of the field's domain: `roomTemperature` and `roomHumidity` are `sensor.*`, `weather` is
 `weather.*`, each calendar is `calendar.*` (lower-case letters, digits and `_` after the dot).
+
+## Over-the-air updates (companion app)
+
+JavaScript and asset updates for the companion app over the Expo Updates protocol v1. CI builds and signs each
+manifest; the hub stores it byte for byte and never signs or changes it. The app verifies the signature against the
+certificate built into it, and every file's hash is inside the signed manifest, so a compromised hub can't push code.
+The hub does not check the RSA signature itself.
+
+- `PUT /v1/updates/assets/{key}` (publisher): raw body, `Content-Type` is stored and served back (default
+  `application/octet-stream`). `key` is the lower-case hex SHA-256 of the body.
+  - 201 `{key}` for a new file, 200 `{key}` if the hub already has it (the body isn't read again).
+  - 400 `bad_key` (not 64 lower-case hex), `bad_content_type` (not `type/subtype[; charset=…]`, ≤ 100 characters),
+    `hash_mismatch` (body's SHA-256 isn't `key`; nothing is kept). 413 `too_large` over 50 MB: this route alone gets
+    that body cap, every other route keeps its own. 507 `low_disk`.
+  - Files live in `<data>/updates/<key>`, written to `tmp/` first and renamed into place.
+- `POST /v1/updates` (publisher) `{platform: android|ios, runtimeVersion, manifest: <string>, signature: <string>}` →
+  201 `{id}`. `manifest` is the manifest JSON as the exact string that was signed; `signature` is the `expo-signature`
+  value, `sig="<base64>", keyid="<id>", alg="rsa-v1_5-sha256"` (≤ 2 KB). Body cap 1 MB.
+  - 400 `bad_signature` (signature not that shape); `bad_manifest` (not a JSON object, or `id` not a UUID, `createdAt`
+    not an ISO time with a zone, `launchAsset` not an object, `assets` not a list, a file without a 64-hex `key`);
+    `runtime_mismatch` (manifest's `runtimeVersion` isn't the field); `bad_asset_hash` (a file's `hash` isn't the
+    base64url, unpadded, of the SHA-256 its `key` names); `bad_asset_url` (`url` not http(s) or not ending in
+    `/v1/updates/assets/<key>`); `unknown_asset` (a file the hub hasn't been sent). 409 `already_published` for an
+    `id` already stored. 422 `invalid_request` for a bad `platform` or missing field.
+  - Updates are immutable. To roll back, publish a newer update with the old files.
+- `GET /v1/updates/manifest` (public: the app checks before it is paired). Reads `expo-platform` and
+  `expo-runtime-version`, or the query parameters `platform` and `runtime-version` if the headers are missing;
+  400 `bad_platform` / `bad_runtime_version` otherwise. 60 per minute per address (IPv6: per /64), then 429
+  `rate_limited` with `Retry-After`.
+  - Every response carries `expo-protocol-version: 1`, `expo-sfv-version: 0`, `cache-control: private, max-age=0`.
+  - No update for that platform and runtime version → 204.
+  - Otherwise 200, `content-type: multipart/mixed; boundary=<b>`, with the newest update for the pair (by publish time):
+    1. `content-disposition: form-data; name="manifest"`, `content-type: application/json; charset=utf-8`,
+       `expo-signature: <signature as published>`; body: the manifest exactly as published.
+    2. `content-disposition: form-data; name="extensions"`, `content-type: application/json`; body
+       `{"assetRequestHeaders":{}}`.
+- `GET /v1/updates/assets/{key}` (public) → the file with its stored content type,
+  `cache-control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff` and a sandboxing CSP (so a
+  file can never run as a page on the hub's origin). 404 `not_found` for an unknown key. 300 per hour per address,
+  then 429 `rate_limited`.
 
 ## Feedback agent
 

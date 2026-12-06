@@ -18,12 +18,14 @@ class Settings:
     signal_from: str = ""
     signal_to: str = ""
     # Clients created at startup from token hashes, so no shell in the container is needed:
-    # JSON list of {"kind": "frame"|"receiver"|"agent", "name": ..., "sha256": <sha256 of the token>}
+    # JSON list of {"kind": "frame"|"receiver"|"agent"|"publisher", "name": ..., "sha256": <sha256 of the token>}
     bootstrap_clients: str = ""
     # People (by id) who may manage devices and frame settings, from any of their phones or browsers
     admin_persons: frozenset[int] = frozenset()
 
     max_photo_bytes: int = 40 * 1024 * 1024
+    # Over-the-air update files (JS bundles, images, fonts) published by CI
+    max_update_asset_bytes: int = 50 * 1024 * 1024
     min_free_bytes: int = 5 * 1024 ** 3
     photos_per_day: int = 300
     web_uploads: int = 50

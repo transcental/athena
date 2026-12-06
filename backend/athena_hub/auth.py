@@ -12,7 +12,11 @@ SCOPES = {
     "frame": ["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read"],
     "receiver": ["photos:upload"],
     "agent": ["feedback:read", "feedback:ack", "feedback:status"],
+    # CI publishing over-the-air updates for the companion app
+    "publisher": ["updates:publish"],
 }
+# Kinds created from token hashes at startup (ATHENA_BOOTSTRAP_CLIENTS) rather than by pairing
+BOOTSTRAP_KINDS = ("frame", "receiver", "agent", "publisher")
 SESSION_DAYS = 30
 
 # Unambiguous characters for codes typed by hand (no 0/O, 1/I/L)
@@ -63,14 +67,14 @@ def create_client(conn, kind: str, name: str, person_id=None, platform=None, app
 
 
 def bootstrap(conn, spec: str) -> int:
-    """Creates frame/receiver/agent clients from token hashes (ATHENA_BOOTSTRAP_CLIENTS). Existing ones are left alone,
-    including revoked ones, so revoking with the CLI sticks."""
+    """Creates frame/receiver/agent/publisher clients from token hashes (ATHENA_BOOTSTRAP_CLIENTS). Existing ones are left
+    alone, including revoked ones, so revoking with the CLI sticks."""
     if not spec.strip():
         return 0
     added = 0
     for item in json.loads(spec):
         kind, digest = item["kind"], item["sha256"].lower()
-        if kind not in ("frame", "receiver", "agent") or len(digest) != 64:
+        if kind not in BOOTSTRAP_KINDS or len(digest) != 64:
             raise ValueError("bad bootstrap client")
         if conn.execute("SELECT 1 FROM clients WHERE token_sha256 = ?", (digest,)).fetchone():
             continue
