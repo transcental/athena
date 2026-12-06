@@ -1,7 +1,9 @@
 // Pure (no React Native imports) so it runs under `node --test`. session.ts supplies the real stores.
 
 export type Person = { id?: string; name: string; colour?: string | null };
-export type Me = { clientId?: string; deviceName?: string; person: Person | null; isAdmin?: boolean };
+/** Whether the hub takes a personal Immich key, and whether this person has set one. The key itself never comes back. */
+export type ImmichKeyState = { available: boolean; set: boolean };
+export type Me = { clientId?: string; deviceName?: string; person: Person | null; isAdmin?: boolean; immichKey?: ImmichKeyState };
 
 export type Session =
   | { status: 'loading' }

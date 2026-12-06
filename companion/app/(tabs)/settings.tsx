@@ -7,7 +7,7 @@ import { Body, Button, Card, ErrorText, Field, Screen, Title } from '../../compo
 import { ApiError, api, describeError } from '../../lib/api';
 import { API_HOST } from '../../lib/config';
 import { RUNNING_UPDATE } from '../../lib/otaUpdates';
-import { signOut, updateMe, useSession } from '../../lib/session';
+import { signOut, updateMe, useSession, type Me } from '../../lib/session';
 
 export default function Settings() {
   const session = useSession();
@@ -97,6 +97,8 @@ export default function Settings() {
         <Button title="Save" onPress={save} busy={busy} disabled={!dirty || !name.trim() || !device.trim()} />
       </Card>
 
+      {me?.immichKey?.available ? <ImmichKey me={me} /> : null}
+
       <Card>
         <Title>Pairing</Title>
         <Body muted>Paired with {API_HOST}.</Body>
@@ -107,5 +109,80 @@ export default function Settings() {
         athena {Application.nativeApplicationVersion ?? '?'} ({Application.nativeBuildVersion ?? '?'}) · {RUNNING_UPDATE}
       </Body>
     </Screen>
+  );
+}
+
+/** Your own Immich API key, so photos you send land in your Immich account. The hub never sends the key back. */
+function ImmichKey({ me }: { me: Me }) {
+  const isSet = me.immichKey?.set ?? false;
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+
+  async function save() {
+    setBusy(true);
+    setError('');
+    setNote('');
+    try {
+      const { immichKey } = await api.setImmichKey(key.trim());
+      await updateMe({ ...me, immichKey });
+      setKey('');
+      setNote('Saved. Photos you send now go to your Immich account.');
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function confirmRemove() {
+    Alert.alert('Remove your Immich key?', "Photos you send are then saved with the household's Immich account.", [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Remove',
+        style: 'destructive',
+        onPress: async () => {
+          setError('');
+          setNote('');
+          try {
+            await api.removeImmichKey();
+            await updateMe({ ...me, immichKey: { available: true, set: false } });
+            setNote('Key removed.');
+          } catch (e) {
+            setError(describeError(e));
+          }
+        },
+      },
+    ]);
+  }
+
+  return (
+    <Card>
+      <Title>Immich</Title>
+      <Body muted>
+        Add your own Immich API key and the photos you send go to your Immich account, and still to the household album. The
+        household album has to be shared with your Immich account first.
+      </Body>
+      <Body>{isSet ? 'Your key is set.' : "No key set: your photos are saved with the household's account."}</Body>
+      <Field
+        label={isSet ? 'Replace your Immich API key' : 'Your Immich API key'}
+        value={key}
+        onChangeText={(t) => {
+          setKey(t);
+          setNote('');
+        }}
+        secureTextEntry
+        autoCapitalize="none"
+        autoCorrect={false}
+        autoComplete="off"
+        textContentType="none"
+        maxLength={200}
+      />
+      <ErrorText>{error}</ErrorText>
+      {note ? <Body muted>{note}</Body> : null}
+      <Button title="Save key" onPress={save} busy={busy} disabled={!key.trim()} />
+      {isSet ? <Button title="Remove key" kind="danger" onPress={confirmRemove} disabled={busy} /> : null}
+    </Card>
   );
 }

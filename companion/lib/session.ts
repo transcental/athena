@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react';
 import { API_BASE, KEYCHAIN_GROUP } from './config';
 import { restoreSession, type Me, type Session } from './restore';
 
-export type { Me, Person, Session } from './restore';
+export type { ImmichKeyState, Me, Person, Session } from './restore';
 
 // The iOS share extension reads these two items (targets/share/ShareViewController.swift): service
 // "athena:no-auth", account "deviceToken" / "apiBase". That is expo-secure-store 58.0.3's layout, which

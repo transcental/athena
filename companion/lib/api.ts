@@ -1,6 +1,6 @@
 import { API_BASE } from './config';
 import { ApiError, parseError } from './errors';
-import { getSession, signOut, type Me, type Person } from './session';
+import { getSession, signOut, type ImmichKeyState, type Me, type Person } from './session';
 
 export { ApiError };
 
@@ -78,6 +78,10 @@ export const api = {
   deleteSnapshot: () => request<void>('/v1/me/calendar-snapshot', { method: 'DELETE' }),
   sendFeedback: (form: FormData) => request<{ id: string }>('/v1/feedback', { method: 'POST', form, timeoutMs: 120_000 }),
   myFeedback: () => request<{ items: FeedbackItem[] }>('/v1/me/feedback'),
+  // The hub checks the key with Immich before saving it, so allow for a slow Immich
+  setImmichKey: (key: string) =>
+    request<{ immichKey: ImmichKeyState }>('/v1/me/immich-key', { method: 'PUT', json: { key }, timeoutMs: 45_000 }),
+  removeImmichKey: () => request<void>('/v1/me/immich-key', { method: 'DELETE' }),
 };
 
 const MESSAGES: Record<string, string> = {
@@ -92,6 +96,12 @@ const MESSAGES: Record<string, string> = {
   too_many_pixels: 'That photo has too many pixels.',
   low_disk: 'The server is low on space. Try again later.',
   unauthorized: 'This phone was unpaired.',
+  invalid_key: "Immich didn't accept that key. Check you copied all of it.",
+  album_not_shared: "That key works, but your Immich account can't see the household album. Ask Amber to share it with you.",
+  immich_unreachable: "The server couldn't reach Immich to check the key. Try again in a bit.",
+  not_configured: "The server isn't set up for personal Immich keys.",
+  no_person: "This phone isn't linked to a person. Unpair and pair it again.",
+  invalid_request: "That wasn't accepted. Check it and try again.",
 };
 
 export function describeError(e: unknown): string {
