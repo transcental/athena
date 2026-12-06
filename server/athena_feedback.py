@@ -60,7 +60,8 @@ TOOL_DIRS = [os.path.join(HOME, p) for p in (".local/share/fnm/aliases/default/b
 
 ID_RE = re.compile(r"fb_[a-z2-7]{16}")   # the hub's feedback ids; anything else is never used as a path
 STATUSES = ("triaged", "building", "shipped", "declined")
-ITEM_FIELDS = ("id", "receivedAt", "category", "platform", "appVersion", "deviceLabel", "text", "hasScreenshot")
+# fromAdmin: the hub says an admin (Amber) sent it; the runbook treats that as her decision, never needing approval
+ITEM_FIELDS = ("id", "receivedAt", "category", "platform", "appVersion", "deviceLabel", "text", "hasScreenshot", "fromAdmin")
 MAX_NOTE = 300
 DAILY_CAP = 5
 RENAG_SECONDS = 24 * 3600

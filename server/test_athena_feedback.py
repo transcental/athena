@@ -48,7 +48,7 @@ def fid(n):
 
 def item(n, shot=False, **kw):
     d = {"id": fid(n), "receivedAt": f"2026-12-06T10:0{n % 10}:00Z", "deviceLabel": "Pixel", "platform": "android",
-         "appVersion": "1.4.0", "category": "bug", "text": TEXT, "hasScreenshot": shot}
+         "appVersion": "1.4.0", "category": "bug", "text": TEXT, "hasScreenshot": shot, "fromAdmin": False}
     d.update(kw)
     return d
 
@@ -225,7 +225,7 @@ class Base(unittest.TestCase):
 
 class PollTest(Base):
     def test_saves_items_and_screenshot_before_acking_with_private_modes_then_starts_an_agent(self):
-        self.hub.add(item(0, shot=True), item(1))
+        self.hub.add(item(0, shot=True), item(1, fromAdmin=True))
         self.hub.shots[fid(0)] = SHOT
         r = self.run_cli("poll")
         self.assertEqual(0, r.returncode, r.stderr)
@@ -236,6 +236,7 @@ class PollTest(Base):
         self.assertEqual({k: v for k, v in item(0, shot=True).items()}, saved)
         self.assertEqual(SHOT, read(os.path.join(a, "screenshot.jpg"), "rb"))
         self.assertFalse(os.path.exists(os.path.join(self.inbox, fid(1), "screenshot.jpg")))
+        self.assertIs(True, json.loads(read(os.path.join(self.inbox, fid(1), "item.json")))["fromAdmin"], "Amber's own feedback is marked")
         for d in (self.dir, self.inbox, a, os.path.join(self.dir, "done")):
             self.assertEqual(0o700, mode_of(d), d)
         for f in (os.path.join(a, "item.json"), os.path.join(a, "screenshot.jpg"), self.claims):

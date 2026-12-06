@@ -1088,10 +1088,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/agent/feedback")
     def agent_feedback(limit: int = 50, client=Depends(require("feedback:read"))):
         with db.closing(conn()) as c:
-            rows = c.execute("SELECT * FROM feedback WHERE acked_at IS NULL ORDER BY received_at LIMIT ?", (max(1, min(limit, 50)),)).fetchall()
+            rows = c.execute("SELECT f.*, cl.person_id AS sender_person FROM feedback f LEFT JOIN clients cl ON cl.id = f.client_id"
+                             " WHERE f.acked_at IS NULL ORDER BY f.received_at LIMIT ?", (max(1, min(limit, 50)),)).fetchall()
+        # fromAdmin: sent by an admin (Amber), so the agent treats it as her decision rather than a housemate's suggestion
         return {"items": [{"id": r["id"], "receivedAt": r["received_at"], "deviceLabel": r["device_label"], "platform": r["platform"],
                            "appVersion": r["app_version"], "category": r["category"], "text": r["text"],
-                           "hasScreenshot": bool(r["screenshot_path"])} for r in rows]}
+                           "hasScreenshot": bool(r["screenshot_path"]),
+                           "fromAdmin": r["sender_person"] is not None and r["sender_person"] in settings.admin_persons}
+                          for r in rows]}
 
     @app.get("/v1/agent/feedback/{fid}/screenshot")
     def agent_screenshot(fid: str, client=Depends(require("feedback:read"))):

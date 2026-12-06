@@ -567,7 +567,9 @@ def test_feedback_alert_failure_does_not_fail_the_status(admin_session, web_sett
         raise httpx.ConnectError("signal is down")
 
     real_alert = notify.alert
-    monkeypatch.setattr("athena_hub.app.alert", lambda s, title, message: real_alert(s, title, message, transport=httpx.MockTransport(down)))
+    # No waits between retries here: alerts go out one at a time, so the pairing alert's retries come first
+    monkeypatch.setattr("athena_hub.app.alert",
+                        lambda s, title, message: real_alert(s, title, message, transport=httpx.MockTransport(down), delays=(0, 0)))
     settings = replace(web_settings, signal_url="https://signal.test", signal_token="t", signal_to="+2")
     with TestClient(create_app(settings)) as c:
         pair_browser(c, make_token(settings, "frame", "frame"), person="Sam")
@@ -797,3 +799,13 @@ def test_cleanup_drops_dead_sessions(hub, frame, web_settings):
     with db.closing(db.connect(db_path(web_settings))) as c:
         assert c.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0
         assert c.execute("SELECT count(*) FROM webauthn_challenges").fetchone()[0] == 0
+
+
+def test_agent_feedback_says_whether_an_admin_sent_it(hub, frame, web_settings, admin_session):
+    use_session(hub, admin_session)
+    mine = hub.post("/v1/feedback", data={"text": "Night mode could be livelier", "category": "idea"}, headers=X).json()["id"]
+    pair_browser(hub, frame, person="Sam", device="Sam's Laptop")
+    theirs = hub.post("/v1/feedback", data={"text": "Bigger clock", "category": "idea"}, headers=X).json()["id"]
+    agent = make_token(web_settings, "agent", "poller")
+    flags = {i["id"]: i["fromAdmin"] for i in hub.get("/v1/agent/feedback", headers=bearer(agent)).json()["items"]}
+    assert flags == {mine: True, theirs: False}

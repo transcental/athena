@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import io
 import json
 import threading
@@ -467,6 +468,45 @@ def test_signal_alert_shape(settings):
     s = type(settings)(**{**settings.__dict__, "signal_url": "https://signal.test", "signal_token": "t", "signal_from": "+1", "signal_to": "+2"})
     asyncio.run(alert(s, "Title", "Body", transport=httpx.MockTransport(handler)))
     assert seen == {"auth": "Bearer t", "path": "/v2/send", "body": {"message": "Title\nBody", "recipients": ["+2"], "number": "+1"}}
+
+
+def test_signal_alert_retries_a_refused_send_and_masks_the_reason(settings, caplog):
+    from athena_hub.notify import alert
+    answers = [httpx.Response(400, json={"error": "busy sending to +44 7700 900123"}), httpx.Response(201, json={})]
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return answers.pop(0)
+
+    s = type(settings)(**{**settings.__dict__, "signal_url": "https://signal.test", "signal_token": "t", "signal_to": "+2"})
+    with caplog.at_level(logging.INFO, logger="athena.notify"):
+        asyncio.run(alert(s, "Title", "Body", transport=httpx.MockTransport(handler), delays=(0, 0)))
+    assert len(seen) == 2
+    assert "7700" not in caplog.text and "busy sending to +## ####" in caplog.text
+    assert "rejected" not in caplog.text
+
+
+def test_signal_alerts_go_out_one_at_a_time(settings):
+    from athena_hub.notify import alert
+    active, peak = 0, 0
+
+    async def handler(request):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.05)
+        active -= 1
+        return httpx.Response(201, json={})
+
+    s = type(settings)(**{**settings.__dict__, "signal_url": "https://signal.test", "signal_token": "t", "signal_to": "+2"})
+
+    async def both():
+        t = httpx.MockTransport(handler)
+        await asyncio.gather(alert(s, "A", "1", transport=t), alert(s, "B", "2", transport=t))
+
+    asyncio.run(both())
+    assert peak == 1
 
 
 def test_no_signal_alert_without_signal_config(settings):
