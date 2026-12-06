@@ -34,7 +34,7 @@ def image(retro, storage_path: str) -> bytes:
     import requests
     url = f"https://firebasestorage.googleapis.com/v0/b/retro-media-multi/o/{quote(storage_path, safe='')}?alt=media"
     with requests.get(url, headers=retro.get_auth_header(), timeout=60, stream=True) as r:
-        # Deleted, or the friend took their key back: that photo is gone, Retro itself is fine
+        # Refused: the post was deleted or the key taken back, or Retro-wide trouble; the hub tells which apart
         if r.status_code in (403, 404):
             raise SystemExit(EXIT_UNAVAILABLE)
         r.raise_for_status()

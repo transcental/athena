@@ -220,6 +220,19 @@ def test_a_post_retro_still_lists_but_wont_serve_is_retros_trouble(client, setti
     assert states(path) == {"u1/2026_49/m1": "failed", "u1/2026_49/m2": "queued"}
 
 
+def test_a_listed_post_refused_for_hours_stops_holding_up_the_queue(client, settings, monkeypatch):
+    path = Path(settings.data_dir) / "hub.db"
+    source = FakeSource([post(1, timedelta(hours=1))], image=retro.PostUnavailable("unavailable"))
+    retro.queue_posts(path, asyncio.run(source.fetch()), NOW)
+    listed, refused = {"u1/2026_49/m1"}, {}
+    with pytest.raises(retro.SourceError):
+        client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, listed, refused)
+    refused["u1/2026_49/m1"] -= retro.REFUSED_FOR
+    for _ in range(retro.MAX_ATTEMPTS):
+        assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, listed, refused) is False
+    assert states(path) == {"u1/2026_49/m1": "failed"}
+
+
 def test_a_too_large_photo_counts_even_if_listed(client, settings):
     path = Path(settings.data_dir) / "hub.db"
     source = FakeSource([post(1, timedelta(hours=1))], image=retro.PostTooLarge("too large"))
