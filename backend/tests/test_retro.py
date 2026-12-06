@@ -120,6 +120,29 @@ def test_a_quiet_friends_old_posts_are_never_shown_again_and_again(tmp_path):
     assert {k: v for k, v in states(path).items() if k.startswith("u1/")} == {"u1/2026_49/m1": "skipped", "u1/2026_49/m2": "skipped"}
 
 
+def test_a_post_still_listed_is_remembered_past_the_pruning_age(tmp_path, monkeypatch):
+    # Take the staleness rule out of the way, so only seen_at keeps it from being queued again
+    monkeypatch.setattr(retro, "STALE", timedelta(days=3650))
+    path = db_path(tmp_path)
+    retro.queue_posts(path, [(post(1, timedelta(days=1)), "Sam on Retro")], NOW)
+    with db.closing(db.connect(path)) as c:
+        c.execute("UPDATE retro_posts SET state = 'shown'")
+    for day in range(10, 200, 10):
+        assert retro.queue_posts(path, [(post(1, timedelta(days=1)), "Sam on Retro")], NOW + timedelta(days=day)) == 0
+    assert states(path) == {"u1/2026_49/m1": "shown"}
+
+
+def test_a_post_without_a_time_is_shown_once(tmp_path):
+    path = db_path(tmp_path)
+    retro.queue_posts(path, [(post(9, timedelta(hours=1), uid="u2"), "Alex on Retro")], NOW)  # not the first run
+    timeless = retro.Post("u1/w/m", "media/u1/w/m.jpg", 0.0)
+    assert retro.queue_posts(path, [(timeless, "Sam on Retro")], NOW) == 1
+    with db.closing(db.connect(path)) as c:
+        c.execute("UPDATE retro_posts SET state = 'shown' WHERE key = 'u1/w/m'")
+    for day in (1, 30, 90):
+        assert retro.queue_posts(path, [(timeless, "Sam on Retro")], NOW + timedelta(days=day)) == 0
+
+
 def test_millisecond_timestamps_are_read_as_seconds():
     [p] = retro.photo_posts("u1", "w", [{"id": "a", "cloudId": "a.jpg", "uploadedAt": 1_765_000_000_000}])
     assert p.posted_at == 1_765_000_000.0
@@ -179,6 +202,26 @@ def test_a_gone_photo_is_given_up_and_the_queue_moves_on(client, settings):
         assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external) is False
     assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external) is True
     assert states(path) == {"u1/2026_49/m1": "failed", "u1/2026_49/m2": "shown"}
+
+
+def test_many_unavailable_posts_in_a_row_are_retros_trouble(client, settings):
+    path = Path(settings.data_dir) / "hub.db"
+    source = FakeSource([post(n, timedelta(hours=10 - n)) for n in range(5)], image=retro.PostUnavailable("unavailable"))
+    retro.queue_posts(path, asyncio.run(source.fetch()), NOW)
+    seen: set = set()
+    results = []
+    for _ in range(12):
+        try:
+            results.append(client.portal.call(retro.deliver, source, path, client.app.state.ingest_external, seen))
+        except retro.SourceError:
+            results.append("retro")
+    # Posts are given up one by one until enough different ones fail in a row; after that it's Retro-wide
+    # trouble, so no more are lost and the worker gets an error to back off and alert on
+    assert results[:3] == [False, False, False]
+    assert results[-1] == "retro"
+    failed = sorted(k for k, v in states(path).items() if v == "failed")
+    assert failed == ["u1/2026_49/m0", "u1/2026_49/m1"]
+    assert sorted(k for k, v in states(path).items() if v == "queued") == ["u1/2026_49/m2", "u1/2026_49/m3", "u1/2026_49/m4"]
 
 
 def test_retro_trouble_never_costs_a_post(client, settings):

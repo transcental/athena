@@ -45,6 +45,8 @@ STALE = timedelta(days=14)
 KEEP_SEEN = timedelta(days=60)
 # The child's exit code for a photo that's gone (403/404) or too large: that post's problem, not Retro's
 EXIT_UNAVAILABLE = 4
+# This many different posts unavailable in a row is Retro's doing (storage rules, a renamed bucket), not theirs
+UNAVAILABLE_IN_A_ROW = 3
 MAX_QUEUED = 30
 MAX_ATTEMPTS = 3
 FETCH_TIMEOUT = 300
@@ -161,12 +163,14 @@ def queue_posts(db_path: Path, found: list[tuple[Post, str]], at: datetime) -> i
                       (json.dumps({"started": iso(at)}), iso(at)))
         cutoff = (at - (FIRST_WINDOW if first else STALE)).timestamp()
         for post, name in found:
-            state = "skipped" if post.posted_at < cutoff else "queued"
+            # A post without a time counts from when it was first seen
+            posted_at = post.posted_at if post.posted_at > 0 else at.timestamp()
+            state = "skipped" if posted_at < cutoff else "queued"
             # Seen again: keep it remembered (and so never re-queued) while Retro still lists it
             c.execute("UPDATE retro_posts SET seen_at = ? WHERE key = ?", (iso(at), post.key))
             cur = c.execute("INSERT INTO retro_posts (key, friend_name, storage_path, posted_at, state, seen_at)"
                             " VALUES (?,?,?,?,?,?) ON CONFLICT (key) DO NOTHING",
-                            (post.key, name[:MAX_NAME + 10], post.storage_path, post.posted_at, state, iso(at)))
+                            (post.key, name[:MAX_NAME + 10], post.storage_path, posted_at, state, iso(at)))
             queued += cur.rowcount if state == "queued" else 0
         # A long backlog (a friend posted a whole album): keep the newest
         c.execute("UPDATE retro_posts SET state = 'skipped' WHERE state = 'queued' AND key NOT IN"
@@ -205,20 +209,32 @@ def is_night(frame: dict, tz: str, at: datetime) -> bool:
     return (start <= t < end) if start <= end else (t >= start or t < end)
 
 
-async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], Awaitable[None]]) -> bool | None:
+async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], Awaitable[None]],
+                  unavailable: set[str] | None = None) -> bool | None:
     """Hands the oldest queued photo to the frame: True if delivered, False if that photo was unusable, None if
-    nothing was queued. Trouble reaching Retro or on the hub's side is raised, so the photo stays queued."""
+    nothing was queued. Trouble reaching Retro or on the hub's side is raised, so the photo stays queued.
+    [unavailable] collects posts found unavailable since the last delivery, to tell one gone post from Retro-wide trouble."""
     row = await asyncio.to_thread(next_queued, db_path)
     if row is None:
         return None
     try:
         await ingest(await source.image(row["storage_path"]), row["friend_name"])
+    except PostUnavailable:
+        if unavailable is not None:
+            unavailable.add(row["key"])
+            if len(unavailable) >= UNAVAILABLE_IN_A_ROW:
+                raise SourceError("many posts unavailable") from None
+        log.warning("retro photo unavailable")
+        await asyncio.to_thread(mark, db_path, row["key"], failed=True)
+        return False
     except ValueError as exc:
         # The photo itself: gone, too large, or not an image we can read
         log.warning("retro photo unusable: %s", str(exc)[:80])
         await asyncio.to_thread(mark, db_path, row["key"], failed=True)
         return False
     await asyncio.to_thread(mark, db_path, row["key"], "shown")
+    if unavailable is not None:
+        unavailable.clear()
     return True
 
 
@@ -229,6 +245,7 @@ async def worker(settings, db_path: Path, stop: asyncio.Event, ingest: Callable[
     source: Source = (source_factory or ChildSource)(settings.retro_refresh_token, stop)
     next_fetch = next_delivery = 0.0
     failures = 0
+    unavailable: set[str] = set()
     last_alert: datetime | None = None
     while not stop.is_set():
         mono = time.monotonic()
@@ -241,7 +258,7 @@ async def worker(settings, db_path: Path, stop: asyncio.Event, ingest: Callable[
                     log.info("retro: %d new photo(s) queued", queued)
                 failures = 0
             if mono >= next_delivery and not is_night(await asyncio.to_thread(frame_settings), settings.frame_tz, now()):
-                if await deliver(source, db_path, ingest) is not None:
+                if await deliver(source, db_path, ingest, unavailable) is not None:
                     next_delivery = mono + DELIVER_EVERY.total_seconds()
         except Exception as exc:
             if stop.is_set():
