@@ -1,0 +1,7 @@
+{
+  "name": "athena-play-update",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Google Play In-App Updates for the athena companion (Android only)",
+  "main": "index.ts"
+}

@@ -3,6 +3,7 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
 import { AppState, Platform, View } from 'react-native';
 
+import { UpdateBanner } from '../components/UpdateBanner';
 import { Body, Screen, Title } from '../components/ui';
 import { syncCalendars } from '../lib/calendar';
 import { API_BASE } from '../lib/config';
@@ -43,8 +44,9 @@ export default function RootLayout() {
   if (session.status === 'loading') return <View style={{ flex: 1 }} />;
 
   return (
-    <>
+    <View style={{ flex: 1 }}>
       <StatusBar style="auto" />
+      <UpdateBanner />
       <Stack>
         <Stack.Protected guard={paired}>
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
@@ -54,6 +56,6 @@ export default function RootLayout() {
           <Stack.Screen name="pair" options={{ headerShown: false }} />
         </Stack.Protected>
       </Stack>
-    </>
+    </View>
   );
 }
