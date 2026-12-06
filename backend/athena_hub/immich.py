@@ -15,6 +15,7 @@ from .notify import alert
 log = logging.getLogger("athena.immich")
 BACKOFF = [5, 15, 60, 300, 900]
 MAX_ATTEMPTS = 20
+KEEP_RETRO_DISPLAY = 10
 
 
 class Permanent(Exception):
@@ -113,7 +114,7 @@ async def maybe_alert(settings, db_path: Path, last_alert):
 
 def cleanup(settings, db_path: Path) -> None:
     """Retention: originals 24 h after upload (7 days if the upload failed for good), display copies beyond
-    the newest 50, feedback 30 days after it was handled, calendars from phones that stopped syncing a week ago,
+    the newest 50 (friends' Retro posts: the newest 10, for a day), feedback 30 days after it was handled, calendars from phones that stopped syncing a week ago,
     and dead browser sessions and passkey challenges."""
     tmp = Path(settings.data_dir) / "tmp"
     if tmp.exists():
@@ -139,7 +140,14 @@ def cleanup(settings, db_path: Path) -> None:
                                 " AND uploaded_at < ?", (cutoff,)).fetchall():
             Path(row["original_path"]).unlink(missing_ok=True)
             conn.execute("UPDATE photos SET original_path=NULL WHERE id=?", (row["id"],))
-        for row in conn.execute("SELECT id, display_path FROM photos WHERE display_path IS NOT NULL ORDER BY seq DESC LIMIT -1 OFFSET ?",
-                                (settings.keep_display,)).fetchall():
+        # Friends' Retro posts are only for the frame's instant display: they get their own short retention,
+        # so a friend's busy week can't push the household's own photos out
+        stale = conn.execute("SELECT id, display_path FROM photos WHERE display_path IS NOT NULL AND source != 'retro'"
+                             " ORDER BY seq DESC LIMIT -1 OFFSET ?", (settings.keep_display,)).fetchall()
+        stale += conn.execute("SELECT id, display_path FROM photos WHERE display_path IS NOT NULL AND source = 'retro'"
+                              " AND (received_at < ? OR id NOT IN (SELECT id FROM photos WHERE display_path IS NOT NULL"
+                              " AND source = 'retro' ORDER BY seq DESC LIMIT ?))",
+                              (iso(now() - timedelta(hours=24)), KEEP_RETRO_DISPLAY)).fetchall()
+        for row in stale:
             Path(row["display_path"]).unlink(missing_ok=True)
             conn.execute("UPDATE photos SET display_path=NULL WHERE id=?", (row["id"],))

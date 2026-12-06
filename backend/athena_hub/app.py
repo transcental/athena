@@ -755,17 +755,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             tmp.unlink(missing_ok=True)
 
-    async def ingest_external(data: bytes, from_name: str, source: str = "retro") -> None:
-        """A photo from outside the household (a friend's Retro post) for the frame: display copy only, no Immich."""
-        mime = images.sniff(data[:16])
+    async def ingest_external(raw: bytes, from_name: str, source: str = "retro") -> None:
+        """A photo from outside the household (a friend's Retro post) for the frame: display copy only, no Immich.
+        ValueError means the photo itself is unusable; anything else is the hub's trouble and worth retrying."""
+        mime = images.sniff(raw[:16])
         if mime is None:
             raise ValueError("unsupported_type")
+        if shutil.disk_usage(data).free < settings.min_free_bytes:
+            raise OSError("low_disk")
         tmp = dirs["tmp"] / secrets.token_hex(8)
         display = None
         try:
-            tmp.write_bytes(data)
+            tmp.write_bytes(raw)
             async with decode_slots:
-                jpeg, taken = await run_in_threadpool(images.display_copy, tmp)
+                try:
+                    jpeg, taken = await run_in_threadpool(images.display_copy, tmp)
+                except MemoryError:
+                    raise
+                except Exception as exc:
+                    raise ValueError(f"unreadable_image: {type(exc).__name__}") from None
             async with inbox_cond:
                 with db.closing(conn()) as c, db.transaction(c):
                     seq = next_seq(c)
@@ -773,7 +781,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     display.write_bytes(jpeg)
                     c.execute("INSERT INTO photos (id, seq, sha1, client_id, person_id, source, mime, bytes, received_at, taken_at,"
                               " display_path, immich_status, from_name) VALUES (?,?,?,?,NULL,?,?,?,?,?,?,'skipped',?)",
-                              ("p_" + secrets.token_hex(8), seq, hashlib.sha1(data).hexdigest(), source, source, mime, len(data),
+                              ("p_" + secrets.token_hex(8), seq, hashlib.sha1(raw).hexdigest(), source, source, mime, len(raw),
                                auth.iso(auth.now()), taken, str(display), from_name))
                 inbox_cond.notify_all()
         except BaseException:

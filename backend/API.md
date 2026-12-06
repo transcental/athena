@@ -107,7 +107,11 @@ Every 30 minutes the hub queues new photos (no videos) from that person's friend
 run only takes the last three days. Queued photos go to the frame inbox one at a time, at most one every 5 minutes
 and not during the frame's night hours (`nightStart`/`nightEnd` from the frame settings, in `ATHENA_FRAME_TZ`).
 Each is an inbox photo with `source: "retro"` and `from.name` "<name> on Retro". They are not added to the Immich
-album, and only the display copy is kept. Admins get a Signal alert (at most every 12 h) if Retro stops working.
+album; the display copy is kept for a day (the newest 10 at most), apart from the household's own 50. Set the night
+hours in the frame settings and `ATHENA_FRAME_TZ` to the frame's zone, or the hub falls back to 23:00–07:00 New York
+time. The frame itself never wakes for a Retro photo at night: it shows it next in the dim night slideshow.
+The SDK runs in a child process that gets only the token and is killed after 5 minutes or when the hub stops.
+Admins get a Signal alert (after two failures in a row, at most every 12 h) if Retro stops working.
 
 ## Over-the-air updates (companion app)
 

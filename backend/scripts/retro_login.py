@@ -9,7 +9,9 @@ into the hub's ATHENA_RETRO_REFRESH_TOKEN secret (Coolify) and don't send it to 
 can do on Retro. The hub only reads your friends' posts with it. To stop, remove the secret and sign out of
 Retro on your devices.
 """
+import contextlib
 import getpass
+import io
 
 from retro_sdk import Retro
 
@@ -17,9 +19,13 @@ from retro_sdk import Retro
 def main() -> None:
     phone = input("Your phone number, international format (e.g. +441234567890): ").strip()
     retro = Retro()
-    retro.send_code(phone)
+    # The SDK prints Retro's raw responses, tokens included; keep them off the screen
+    with contextlib.redirect_stdout(io.StringIO()):
+        retro.send_code(phone)
     code = getpass.getpass("Code from the text message (not shown): ").strip()
-    if not retro.verify_code(code, phone_number=phone):
+    with contextlib.redirect_stdout(io.StringIO()):
+        ok = retro.verify_code(code, phone_number=phone)
+    if not ok or not retro.refresh_token:
         raise SystemExit("That code didn't work. Run this again for a new one.")
     print("\nPaste this into ATHENA_RETRO_REFRESH_TOKEN, then clear your terminal:\n")
     print(retro.refresh_token)

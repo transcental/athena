@@ -3,15 +3,23 @@
 Retro has no public API or feed, so this uses retro-sdk (unofficial, pinned in pyproject.toml) with one person's
 Retro sign-in. That person signs in on their own machine with scripts/retro_login.py and puts the refresh token in
 ATHENA_RETRO_REFRESH_TOKEN themselves: the hub only reads it from the environment, and never stores, logs or returns
-it. The token can do anything that person can do on Retro, so only read calls are made here.
+it. The token can do anything that person can do on Retro, so only read calls are made with it.
+
+The SDK runs in a short-lived child process (retro_child.py) that gets the token and nothing else from the hub:
+its calls have no timeouts and it pulls in gRPC, so a stuck or misbehaving call is killed rather than left to hold
+up the hub, its other workers or a shutdown.
 
 Photos from friends who gave that person their key are queued as they appear (videos skipped), then handed to the
-frame one at a time, at most one every DELIVER_EVERY and never in the frame's night hours, as "From <name> on Retro".
-They don't go to the Immich album; the hub keeps only the small display copy, like any other photo.
+frame one at a time, at most one every DELIVER_EVERY and never in the night hours from the hub's frame settings,
+as "From <name> on Retro". They don't go to the Immich album; the hub keeps only a short-lived display copy.
 """
 import asyncio
+import contextlib
+import json
 import logging
+import os
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, time as dtime, timedelta
@@ -26,15 +34,24 @@ from .notify import alert
 log = logging.getLogger("athena.retro")
 
 FETCH_EVERY = timedelta(minutes=30)
+RETRY_EVERY = timedelta(minutes=5)
 DELIVER_EVERY = timedelta(minutes=5)
 # The first fetch only queues recent posts, so turning this on doesn't replay months of photos
 FIRST_WINDOW = timedelta(days=3)
+# Only the last two weeks are fetched, so older rows can go without anything being queued twice
+KEEP_SEEN = timedelta(days=60)
 MAX_QUEUED = 30
 MAX_ATTEMPTS = 3
-# retro-sdk makes requests without timeouts; a stuck call is abandoned (its thread finishes on its own)
-CALL_TIMEOUT = 300
+FETCH_TIMEOUT = 300
+IMAGE_TIMEOUT = 120
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_NAME = 40
+ALERT_AFTER = 2
+ALERT_EVERY = timedelta(hours=12)
+
+
+class SourceError(Exception):
+    """Retro couldn't be reached or read: worth retrying later, not a reason to give up on a post."""
 
 
 @dataclass(frozen=True)
@@ -45,9 +62,8 @@ class Post:
 
 
 class Source(Protocol):
-    def friends(self) -> list[tuple[str, str]]: ...       # (uid, display name) of friends who gave us their key
-    def posts(self, uid: str) -> list[Post]: ...
-    def image(self, storage_path: str) -> bytes: ...
+    async def fetch(self) -> list[tuple[Post, str]]: ...   # (post, "<name> on Retro") for every friend's recent photo
+    async def image(self, storage_path: str) -> bytes: ...
 
 
 def photo_posts(uid: str, week: str, items: list[dict]) -> list[Post]:
@@ -68,59 +84,73 @@ def display_name(user: dict | None) -> str:
     return f"{name} on Retro"
 
 
-class SdkSource:
-    """retro-sdk behind the read-only calls this module needs."""
+class ChildSource:
+    """Runs `python -m athena_hub.retro_child` for each call, killed on a timeout or when the hub stops."""
 
-    def __init__(self, refresh_token: str):
-        from retro_sdk import FieldFilter, Retro  # imported here so the hub starts without it when Retro is off
-        self._filter = FieldFilter
-        self._retro = Retro(refresh_token=refresh_token)
+    def __init__(self, refresh_token: str, stop: asyncio.Event, command: list[str] | None = None):
+        self._env = {"ATHENA_RETRO_REFRESH_TOKEN": refresh_token, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                     "PYTHONDONTWRITEBYTECODE": "1"}
+        self._stop = stop
+        self._cwd = str(Path(__file__).resolve().parent.parent)
+        self._command = command or [sys.executable, "-m", "athena_hub.retro_child"]
 
-    def friends(self) -> list[tuple[str, str]]:
-        statuses = self._retro.get_friend_statuses(filter=self._filter("hasReceivedKey", "==", True))
-        out = []
-        for s in statuses:
-            if s.get("status") == "accepted" and s.get("id"):
-                out.append((s["id"], display_name(self._retro.get_user(s["id"]))))
+    async def _run(self, args: list[str], timeout: float) -> bytes:
+        proc = await asyncio.create_subprocess_exec(
+            *self._command, *args, cwd=self._cwd, env=self._env,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            # The SDK prints Retro's error responses; they stay out of the hub's logs
+            stderr=asyncio.subprocess.DEVNULL)
+        output = asyncio.ensure_future(proc.communicate())
+        stopped = asyncio.ensure_future(self._stop.wait())
+        try:
+            done, _ = await asyncio.wait({output, stopped}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopped.cancel()
+        if output not in done:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await output
+            raise SourceError("stopped" if self._stop.is_set() else "timeout")
+        out, _ = output.result()
+        if proc.returncode != 0:
+            raise SourceError(f"exit {proc.returncode}")
         return out
 
-    def posts(self, uid: str) -> list[Post]:
-        weeks = sorted(w for w in (self._retro.profile_weeks(uid) or []) if isinstance(w, str))
-        # Only the latest two weeks: new posts land in the current one, or the last one just after the week turns
-        return [p for week in weeks[-2:] for p in photo_posts(uid, week, self._retro.get_week_media(uid, week))]
+    async def fetch(self) -> list[tuple[Post, str]]:
+        try:
+            data = json.loads(await self._run(["fetch"], FETCH_TIMEOUT))
+            return [(Post(str(p["key"]), str(p["storagePath"]), float(p["postedAt"])), str(p["name"])) for p in data["posts"]]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SourceError(f"bad output: {type(exc).__name__}") from None
 
-    def image(self, storage_path: str) -> bytes:
-        import requests
-        from urllib.parse import quote
-        url = f"https://firebasestorage.googleapis.com/v0/b/retro-media-multi/o/{quote(storage_path, safe='')}?alt=media"
-        with requests.get(url, headers=self._retro.get_auth_header(), timeout=60, stream=True) as r:
-            r.raise_for_status()
-            data = bytearray()
-            for chunk in r.iter_content(64 * 1024):
-                data += chunk
-                if len(data) > MAX_IMAGE_BYTES:
-                    raise ValueError("too_large")
-            return bytes(data)
+    async def image(self, storage_path: str) -> bytes:
+        data = await self._run(["image", storage_path], IMAGE_TIMEOUT)
+        if not data or len(data) > MAX_IMAGE_BYTES:
+            raise SourceError("bad image size")
+        return data
 
 
-def fetch(source: Source, db_path: Path, at: datetime) -> int:
-    """Queues friends' new photos. Returns how many were queued."""
-    found: list[tuple[Post, str]] = []
-    for uid, name in source.friends():
-        found += [(p, name) for p in source.posts(uid)]
+def queue_posts(db_path: Path, found: list[tuple[Post, str]], at: datetime) -> int:
+    """Queues friends' new photos and forgets long-past ones. Returns how many were queued."""
     queued = 0
     with db.closing(db.connect(db_path)) as c, db.transaction(c):
-        first = c.execute("SELECT count(*) FROM retro_posts").fetchone()[0] == 0
+        # Recorded once, so the "first run" doesn't come round again after old rows are pruned
+        first = c.execute("SELECT 1 FROM settings WHERE key = 'retro'").fetchone() is None
+        if first:
+            c.execute("INSERT INTO settings (key, value, updated_at) VALUES ('retro', ?, ?)",
+                      (json.dumps({"started": iso(at)}), iso(at)))
         cutoff = (at - FIRST_WINDOW).timestamp()
         for post, name in found:
             state = "skipped" if first and post.posted_at < cutoff else "queued"
             cur = c.execute("INSERT INTO retro_posts (key, friend_name, storage_path, posted_at, state, seen_at)"
                             " VALUES (?,?,?,?,?,?) ON CONFLICT (key) DO NOTHING",
-                            (post.key, name, post.storage_path, post.posted_at, state, iso(at)))
+                            (post.key, name[:MAX_NAME + 10], post.storage_path, post.posted_at, state, iso(at)))
             queued += cur.rowcount if state == "queued" else 0
-        # A long backlog (the frame was off, or a friend posted a whole album): keep the newest
+        # A long backlog (a friend posted a whole album): keep the newest
         c.execute("UPDATE retro_posts SET state = 'skipped' WHERE state = 'queued' AND key NOT IN"
                   " (SELECT key FROM retro_posts WHERE state = 'queued' ORDER BY posted_at DESC LIMIT ?)", (MAX_QUEUED,))
+        c.execute("DELETE FROM retro_posts WHERE state != 'queued' AND posted_at < ?", ((at - KEEP_SEEN).timestamp(),))
     return queued
 
 
@@ -139,7 +169,7 @@ def mark(db_path: Path, key: str, state: str | None = None, failed: bool = False
 
 
 def is_night(frame: dict, tz: str, at: datetime) -> bool:
-    """The frame's night hours, from its hub settings (or the frame's own defaults), in the frame's time zone."""
+    """The frame's night hours, from its hub settings (or the frame's own defaults), in ATHENA_FRAME_TZ."""
     def parse(value, default):
         try:
             return dtime.fromisoformat(value) if isinstance(value, str) else default
@@ -154,16 +184,18 @@ def is_night(frame: dict, tz: str, at: datetime) -> bool:
     return (start <= t < end) if start <= end else (t >= start or t < end)
 
 
-async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], Awaitable[None]]) -> bool:
-    """Hands the oldest queued photo to the frame. True if one was delivered."""
+async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], Awaitable[None]]) -> bool | None:
+    """Hands the oldest queued photo to the frame: True if delivered, False if that photo was unusable, None if
+    nothing was queued. Trouble reaching Retro or on the hub's side is raised, so the photo stays queued."""
     row = next_queued(db_path)
     if row is None:
-        return False
+        return None
+    data = await source.image(row["storage_path"])
     try:
-        data = await asyncio.wait_for(asyncio.to_thread(source.image, row["storage_path"]), CALL_TIMEOUT)
         await ingest(data, row["friend_name"])
-    except Exception as exc:
-        log.warning("retro photo failed: %s", type(exc).__name__)
+    except ValueError as exc:
+        # The photo itself: not an image we can read
+        log.warning("retro photo unusable: %s", exc)
         mark(db_path, row["key"], failed=True)
         return False
     mark(db_path, row["key"], "shown")
@@ -174,33 +206,34 @@ async def worker(settings, db_path: Path, stop: asyncio.Event, ingest: Callable[
                  frame_settings: Callable[[], dict], source_factory=None, tick: float = 60.0) -> None:
     if not settings.retro_enabled:
         return
-    source: Source | None = None
+    source: Source = (source_factory or ChildSource)(settings.retro_refresh_token, stop)
     next_fetch = next_delivery = 0.0
+    failures = 0
     last_alert: datetime | None = None
     while not stop.is_set():
+        mono = time.monotonic()
         try:
-            if source is None:
-                source = (source_factory or SdkSource)(settings.retro_refresh_token)
-            mono = time.monotonic()
             if mono >= next_fetch:
+                next_fetch = mono + RETRY_EVERY.total_seconds()
+                queued = await asyncio.to_thread(queue_posts, db_path, await source.fetch(), now())
                 next_fetch = mono + FETCH_EVERY.total_seconds()
-                queued = await asyncio.wait_for(asyncio.to_thread(fetch, source, db_path, now()), CALL_TIMEOUT)
                 if queued:
                     log.info("retro: %d new photo(s) queued", queued)
-                last_alert = None
+                failures = 0
             if mono >= next_delivery and not is_night(frame_settings(), settings.frame_tz, now()):
-                if await deliver(source, db_path, ingest):
+                if await deliver(source, db_path, ingest) is not None:
                     next_delivery = mono + DELIVER_EVERY.total_seconds()
         except Exception as exc:
+            if stop.is_set():
+                break
             # The exception text can quote Retro's responses; the type is enough to go on
             log.warning("retro worker error: %s", type(exc).__name__)
-            source = None  # signs in again next time, in case the token was refreshed
-            if last_alert is None or now() - last_alert > timedelta(hours=12):
+            next_delivery = max(next_delivery, mono + RETRY_EVERY.total_seconds())
+            failures += 1
+            if failures >= ALERT_AFTER and (last_alert is None or now() - last_alert > ALERT_EVERY):
                 last_alert = now()
                 await alert(settings, "athena: Retro not working",
-                            "The hub couldn't read friends' Retro posts. The Retro sign-in may have expired: whoever set it up "
-                            "can run scripts/retro_login.py again and update ATHENA_RETRO_REFRESH_TOKEN.")
-        try:
+                            "The hub couldn't read friends' Retro posts for a while. The Retro sign-in may have expired: "
+                            "whoever set it up can run scripts/retro_login.py again and update ATHENA_RETRO_REFRESH_TOKEN.")
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=tick)
-        except TimeoutError:
-            pass

@@ -102,7 +102,7 @@ class HomeActivity : Activity() {
         Http.init(this)
         configFile = File(filesDir, "config.json")
         immich = Immich(filesDir)
-        inbox = Inbox(filesDir, { file, sha1, from -> main.post { showShared(file, sha1, from) } }, { type, name -> main.post { codeUsed(type, name) } })
+        inbox = Inbox(filesDir, { file, sha1, from, source -> main.post { showShared(file, sha1, from, source) } }, { type, name -> main.post { codeUsed(type, name) } })
         hub = Hub(filesDir)
         reloadConfig()
 
@@ -471,7 +471,12 @@ class HomeActivity : Activity() {
     // ---- Quick Share ---------------------------------------------------------------
 
     /** Shows a photo that was just sent with Quick Share, over whatever is on screen. */
-    private fun showShared(file: File, sha1: String, from: String?) {
+    private fun showShared(file: File, sha1: String, from: String?, source: String = "") {
+        if (night && source == "retro") {
+            // A friend's Retro post doesn't wake the frame: it joins the dim night slideshow next instead
+            queue.addFirst(Immich.Photo("inbox:$sha1", file))
+            return
+        }
         sharedShown += sha1
         decoder.execute {
             val bmp = try { SlideComposer.compose(file) } catch (e: Throwable) { Log.w(TAG, "shared photo failed", e); null }

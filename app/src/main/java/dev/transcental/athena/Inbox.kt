@@ -14,7 +14,8 @@ import java.io.File
  */
 class Inbox(
     dir: File,
-    private val onPhoto: (file: File, sha1: String, from: String?) -> Unit,
+    /** [source] is where the hub got it: "app", "web", "quickshare", or "retro" for a friend's Retro post. */
+    private val onPhoto: (file: File, sha1: String, from: String?, source: String) -> Unit,
     /** Someone used this frame's code: "joined" (with their name) or "visitor". */
     private val onEvent: (type: String, name: String?) -> Unit,
 ) {
@@ -57,7 +58,7 @@ class Inbox(
                         val file = File(inbox, "$sha1.jpg")
                         if (!file.exists()) download(client, c, item.getString("url"), file)
                         val from = item.optJSONObject("from")?.optString("name")?.takeIf { it.isNotEmpty() }
-                        onPhoto(file, sha1, from)
+                        onPhoto(file, sha1, from, item.optString("source"))
                     }
                 }
                 after = maxOf(after, json.getLong("seq"))
