@@ -26,8 +26,8 @@ class Immich(private val dir: File) {
     fun placeOf(id: String): String = places[id] ?: ""
     private var fingerprint = ""
     private var lastList = 0L
-    // Starts at the first sync, so a restart doesn't sweep the whole album again straight away
-    private var lastPlaceRecheck = System.currentTimeMillis()
+    // Set at the first sync (the clock is only valid by then), so a restart doesn't sweep the album straight away
+    private var lastPlaceRecheck = 0L
 
     /** Photos already on disk, in album order. Safe to call from any thread. */
     @Volatile var photos: List<Photo> = loadIndex()
@@ -54,6 +54,7 @@ class Immich(private val dir: File) {
             val now = System.currentTimeMillis()
             val fp = "${album.optString("updatedAt")}|${album.optInt("assetCount")}"
             // Once a day, photos without a place are looked up again: Immich may have found one since
+            if (lastPlaceRecheck == 0L) lastPlaceRecheck = now
             if (now - lastPlaceRecheck > 24 * 3600_000L) {
                 lastPlaceRecheck = now
                 val it = places.entries.iterator()
