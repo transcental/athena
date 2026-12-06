@@ -178,8 +178,10 @@ class HomeActivity : Activity() {
                 applySettings()
                 val intervalsChanged = before.slideSeconds != config.slideSeconds || before.nightSlideSeconds != config.nightSlideSeconds
                 main.post {
+                    val wasNight = night
                     updateNight()
-                    if (intervalsChanged) rescheduleSlides()
+                    // A switch between night and day has already set the timer
+                    if (intervalsChanged && night == wasNight) rescheduleSlides()
                 }
                 changed = true
             }
