@@ -1,0 +1,13 @@
+# systemd user unit, started by athena-feedback.timer: copy both to ~/.config/systemd/user/ on the agent box, then
+#   systemctl --user daemon-reload && systemctl --user enable --now athena-feedback.timer
+# Pulls new feedback from athena-hub into ~/athena-feedback/inbox and hands it to the feedback agent (see
+# athena_feedback.py). Touch ~/athena-feedback/STOP to pause it.
+[Unit]
+Description=Pull athena feedback and hand it to the feedback agent
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/Projects/athena/server/athena_feedback.py poll
+TimeoutStartSec=10min
+Nice=10

@@ -1,0 +1,12 @@
+# systemd user timer for athena-feedback.service (see there for installing)
+[Unit]
+Description=Poll athena-hub for feedback every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+# Persistent= only acts on OnCalendar= timers; a run missed while the box was off happens OnBootSec after boot anyway
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -38,6 +38,16 @@ Long-press the screen for a diagnostics page.
 
 `companion/` is the phone app (Expo): pair with the frame, send photos from the share sheet or the app, share calendars and send feedback. It talks to athena-hub (`backend/`). See [`companion/README.md`](companion/README.md).
 
+## Feedback agent
+
+Feedback sent from the app is picked up by `server/athena_feedback.py` on the agent box and handed to a coding agent (a Paseo agent labelled `role=athena-feedback`) that triages, builds and ships it.
+
+- `poll` (systemd user timer every 5 minutes) saves each new item to `~/athena-feedback/inbox/<id>/` before acking it on the hub, then hands waiting items to the open agent or starts one.
+- `status <id> <triaged|building|shipped|declined> "<note>"` sets what the sender sees; `can-ship` and `record-ship` keep the agent to 5 merges a day.
+- `touch ~/athena-feedback/STOP` pauses everything.
+
+Setup: put an agent token (scopes `feedback:read`, `feedback:ack`, `feedback:status`) in `~/.config/athena/agent-token` (mode 600) and `{"hubUrl": "https://…"}` in `~/.config/athena/feedback.json`, then copy `server/athena-feedback.service` and `.timer` to `~/.config/systemd/user/` and run `systemctl --user enable --now athena-feedback.timer`. Tests: `python3 -m pytest -q server`.
+
 ## Notes
 
 - Android 6's trust store lacks current roots, so the app bundles ISRG Root X1/X2 and GTS Root R1–R4 (`app/src/main/res/raw`) next to the platform roots.
