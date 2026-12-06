@@ -1,6 +1,7 @@
 # Builds the companion app for iOS. With the App Store Connect secrets (companion/README.md) a push to main,
-# or a manual run, archives a signed build and uploads it to TestFlight. Without them it compiles an unsigned
-# simulator build instead, which still checks the app and the Swift share extension.
+# or a manual run, archives a signed build, uploads it to TestFlight and hands it to the external tester group.
+# Without them it compiles an unsigned simulator build instead, which still checks the app and the Swift share
+# extension.
 name: companion-ios
 
 on:
@@ -25,6 +26,8 @@ jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 90
+    outputs:
+      release: ${{ steps.mode.outputs.release }}
     defaults:
       run:
         working-directory: companion
@@ -131,3 +134,31 @@ jobs:
       - name: Remove key
         if: always()
         run: rm -f "$RUNNER_TEMP/asc.p8"
+
+  # Apple takes a while to process an upload; wait on a cheap runner, then hand the build to the external
+  # TestFlight group and submit it for Beta App Review (scripts/testflight-distribute.mjs)
+  testflight:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Send to testers
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          WHATS_NEW="$(git log -1 --format=%s)" node scripts/testflight-distribute.mjs

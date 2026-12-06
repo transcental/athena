@@ -119,8 +119,9 @@ uploaded as workflow artifacts.
   uploads the bundle straight from its build output.
 - **`.github/workflows/companion-ios.yml`** (macOS 26 runner, free for public repos): install, typecheck, tests
   (including `npm run test:share`), prebuild. With the App Store Connect secrets, a push to `main` or a manual run
-  archives a signed build and uploads it to **TestFlight**. Otherwise it compiles an unsigned simulator build with
-  the placeholder URL and uploads nothing.
+  archives a signed build and uploads it to **TestFlight**; a second job (Linux) waits for Apple to process it, adds
+  it to the external tester group and submits it for Beta App Review (`scripts/testflight-distribute.mjs`). Otherwise
+  it compiles an unsigned simulator build with the placeholder URL and uploads nothing.
 
 ### Secrets (Settings → Secrets and variables → Actions)
 
@@ -159,8 +160,12 @@ Keep it (and its passwords) in the password manager; Play App Signing holds the 
 3. Create an App Store Connect API key (Users and Access → Integrations). Automatic signing in CI creates a
    cloud-managed distribution certificate, which needs the **Admin** role (or a key with access to cloud-managed
    certificates). Store the key as the `ASC_*` secrets.
-4. Add testers as internal TestFlight testers. TestFlight builds expire after 90 days, so run the workflow at least
-   that often.
+4. Fill in TestFlight's Test Information (description, feedback email, Beta App Review contact and notes) and create
+   an external group named `Household` (or set `TESTFLIGHT_GROUP` for the script) with a public link. The first
+   build of each version goes through Beta App Review (usually under a day); later builds of the same version are
+   normally approved within minutes, so leave `version` in `package.json` alone for routine updates. Internal
+   testers need no review but must be members of the App Store Connect team. TestFlight builds expire after 90
+   days, so run the workflow at least that often.
 
 **Google Play**
 
