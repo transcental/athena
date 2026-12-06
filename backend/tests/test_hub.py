@@ -292,6 +292,20 @@ def test_feedback_reaches_agent_and_ack(client, frame_token, settings):
     assert client.get("/v1/agent/feedback", headers=bearer(agent)).json()["items"] == []
 
 
+def test_missing_screenshot_file_is_404_not_500(client, frame_token, settings):
+    phone = pair_phone(client, frame_token)
+    shot = io.BytesIO()
+    Image.new("RGB", (40, 30)).save(shot, "PNG")
+    client.post("/v1/feedback", data={"text": "x", "category": "bug"},
+                files={"screenshot": ("s.png", shot.getvalue(), "image/png")}, headers=bearer(phone))
+    agent = make_token(settings, "agent", "pictor poller")
+    fid = client.get("/v1/agent/feedback", headers=bearer(agent)).json()["items"][0]["id"]
+    for f in (settings.data_dir / "feedback").glob(f"{fid}.*"):
+        f.unlink()
+    r = client.get(f"/v1/agent/feedback/{fid}/screenshot", headers=bearer(agent))
+    assert r.status_code == 404 and r.json() == {"detail": "not_found"}
+
+
 def test_immich_worker_uploads_and_adds_to_album(client, frame_token, settings):
     phone = pair_phone(client, frame_token)
     client.post("/v1/photos", content=jpeg_bytes((800, 600), taken="2026:11:20 14:05:00"), headers=bearer(phone))

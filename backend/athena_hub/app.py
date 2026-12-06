@@ -1097,7 +1097,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def agent_screenshot(fid: str, client=Depends(require("feedback:read"))):
         with db.closing(conn()) as c:
             row = c.execute("SELECT screenshot_path FROM feedback WHERE id = ?", (fid,)).fetchone()
-        if row is None or not row["screenshot_path"]:
+        # A path whose file is gone (moved data dir, cleanup) is a 404 too, not FileResponse's 500: the feedback poller
+        # retries 5xx forever but saves the item without its screenshot on a 404
+        if row is None or not row["screenshot_path"] or not Path(row["screenshot_path"]).is_file():
             raise HTTPException(404, "not_found")
         return FileResponse(row["screenshot_path"], media_type="image/jpeg")
 
