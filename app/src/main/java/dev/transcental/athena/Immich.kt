@@ -26,6 +26,8 @@ class Immich(private val dir: File) {
     fun placeOf(id: String): String = places[id] ?: ""
     private var fingerprint = ""
     private var lastList = 0L
+    // Starts at the first sync, so a restart doesn't sweep the whole album again straight away
+    private var lastPlaceRecheck = System.currentTimeMillis()
 
     /** Photos already on disk, in album order. Safe to call from any thread. */
     @Volatile var photos: List<Photo> = loadIndex()
@@ -51,6 +53,12 @@ class Immich(private val dir: File) {
             val album = getJson(config, "/api/albums/${config.immichAlbumId}")
             val now = System.currentTimeMillis()
             val fp = "${album.optString("updatedAt")}|${album.optInt("assetCount")}"
+            // Once a day, photos without a place are looked up again: Immich may have found one since
+            if (now - lastPlaceRecheck > 24 * 3600_000L) {
+                lastPlaceRecheck = now
+                val it = places.entries.iterator()
+                while (it.hasNext()) if (it.next().value.isEmpty()) it.remove()
+            }
             if (fp != fingerprint || now - lastList > 24 * 3600_000L) {
                 val listed = listImages(config)
                 val ids = listed.map { it.first }
@@ -102,7 +110,7 @@ class Immich(private val dir: File) {
      * Photos that just arrived go first and ones that failed before go last. A network error or a slow
      * server ends the batch (retried next sync). A photo without a place, one the server says is gone or
      * unreadable (4xx other than auth, timeouts or rate limits), or one whose lookup failed on the
-     * server's side [MAX_PLACE_FAILURES] times is remembered as "".
+     * server's side [MAX_PLACE_FAILURES] times is remembered as "" (looked up again once a day).
      */
     private fun fillPlaces(config: Config) {
         val missing = photos.filter { it.id !in places }
@@ -122,6 +130,8 @@ class Immich(private val dir: File) {
                         response.isSuccessful -> PhotoPlace.from(JSONObject(response.body.string()).optJSONObject("exifInfo"))
                         // Gone or unreadable asset; a key or rate-limit problem (401, 403, 429) is retried instead
                         response.code in 400..499 && response.code !in setOf(401, 403, 408, 429) -> ""
+                        // Not about this photo: end the batch and try again next sync, like a network error
+                        response.code in setOf(401, 403, 408, 429) -> throw java.io.IOException("asset lookups refused: HTTP ${response.code}")
                         else -> throw RuntimeException("asset ${photo.id}: HTTP ${response.code}")
                     }
                 }
