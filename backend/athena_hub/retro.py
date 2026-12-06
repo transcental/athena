@@ -38,8 +38,13 @@ RETRY_EVERY = timedelta(minutes=5)
 DELIVER_EVERY = timedelta(minutes=5)
 # The first fetch only queues recent posts, so turning this on doesn't replay months of photos
 FIRST_WINDOW = timedelta(days=3)
-# Only the last two weeks are fetched, so older rows can go without anything being queued twice
+# After the first run, a post older than this is news to nobody: it's recorded but not shown. That matters because
+# a quiet friend's "latest two weeks" can be months old.
+STALE = timedelta(days=14)
+# Seen rows are forgotten this long after they were last fetched; a post fetched again is re-recorded, still stale
 KEEP_SEEN = timedelta(days=60)
+# The child's exit code for a photo that's gone (403/404) or too large: that post's problem, not Retro's
+EXIT_UNAVAILABLE = 4
 MAX_QUEUED = 30
 MAX_ATTEMPTS = 3
 FETCH_TIMEOUT = 300
@@ -52,6 +57,10 @@ ALERT_EVERY = timedelta(hours=12)
 
 class SourceError(Exception):
     """Retro couldn't be reached or read: worth retrying later, not a reason to give up on a post."""
+
+
+class PostUnavailable(ValueError):
+    """This one photo can't be had (deleted, key taken back, too large): counts toward giving up on it."""
 
 
 @dataclass(frozen=True)
@@ -73,7 +82,9 @@ def photo_posts(uid: str, week: str, items: list[dict]) -> list[Post]:
         cloud_id = item.get("cloudId") or ""
         if (item.get("videoDurationSeconds") or 0) > 0 or item.get("videoURL") or not cloud_id or "/" in cloud_id:
             continue
-        posted = item.get("uploadedAt") or item.get("createdAt") or 0
+        posted = float(item.get("uploadedAt") or item.get("createdAt") or 0)
+        if posted > 1e11:  # milliseconds, not seconds
+            posted /= 1000
         out.append(Post(f"{uid}/{week}/{item.get('id') or cloud_id}", f"media/{uid}/{week}/{cloud_id}", float(posted)))
     return out
 
@@ -104,6 +115,12 @@ class ChildSource:
         stopped = asyncio.ensure_future(self._stop.wait())
         try:
             done, _ = await asyncio.wait({output, stopped}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            # Cancelled: never leave a child holding the token behind
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            output.cancel()
+            raise
         finally:
             stopped.cancel()
         if output not in done:
@@ -113,6 +130,8 @@ class ChildSource:
                 await output
             raise SourceError("stopped" if self._stop.is_set() else "timeout")
         out, _ = output.result()
+        if proc.returncode == EXIT_UNAVAILABLE:
+            raise PostUnavailable("unavailable")
         if proc.returncode != 0:
             raise SourceError(f"exit {proc.returncode}")
         return out
@@ -127,7 +146,7 @@ class ChildSource:
     async def image(self, storage_path: str) -> bytes:
         data = await self._run(["image", storage_path], IMAGE_TIMEOUT)
         if not data or len(data) > MAX_IMAGE_BYTES:
-            raise SourceError("bad image size")
+            raise PostUnavailable("bad image size")
         return data
 
 
@@ -140,9 +159,11 @@ def queue_posts(db_path: Path, found: list[tuple[Post, str]], at: datetime) -> i
         if first:
             c.execute("INSERT INTO settings (key, value, updated_at) VALUES ('retro', ?, ?)",
                       (json.dumps({"started": iso(at)}), iso(at)))
-        cutoff = (at - FIRST_WINDOW).timestamp()
+        cutoff = (at - (FIRST_WINDOW if first else STALE)).timestamp()
         for post, name in found:
-            state = "skipped" if first and post.posted_at < cutoff else "queued"
+            state = "skipped" if post.posted_at < cutoff else "queued"
+            # Seen again: keep it remembered (and so never re-queued) while Retro still lists it
+            c.execute("UPDATE retro_posts SET seen_at = ? WHERE key = ?", (iso(at), post.key))
             cur = c.execute("INSERT INTO retro_posts (key, friend_name, storage_path, posted_at, state, seen_at)"
                             " VALUES (?,?,?,?,?,?) ON CONFLICT (key) DO NOTHING",
                             (post.key, name[:MAX_NAME + 10], post.storage_path, post.posted_at, state, iso(at)))
@@ -150,7 +171,7 @@ def queue_posts(db_path: Path, found: list[tuple[Post, str]], at: datetime) -> i
         # A long backlog (a friend posted a whole album): keep the newest
         c.execute("UPDATE retro_posts SET state = 'skipped' WHERE state = 'queued' AND key NOT IN"
                   " (SELECT key FROM retro_posts WHERE state = 'queued' ORDER BY posted_at DESC LIMIT ?)", (MAX_QUEUED,))
-        c.execute("DELETE FROM retro_posts WHERE state != 'queued' AND posted_at < ?", ((at - KEEP_SEEN).timestamp(),))
+        c.execute("DELETE FROM retro_posts WHERE state != 'queued' AND seen_at < ?", (iso(at - KEEP_SEEN),))
     return queued
 
 
@@ -187,18 +208,17 @@ def is_night(frame: dict, tz: str, at: datetime) -> bool:
 async def deliver(source: Source, db_path: Path, ingest: Callable[[bytes, str], Awaitable[None]]) -> bool | None:
     """Hands the oldest queued photo to the frame: True if delivered, False if that photo was unusable, None if
     nothing was queued. Trouble reaching Retro or on the hub's side is raised, so the photo stays queued."""
-    row = next_queued(db_path)
+    row = await asyncio.to_thread(next_queued, db_path)
     if row is None:
         return None
-    data = await source.image(row["storage_path"])
     try:
-        await ingest(data, row["friend_name"])
+        await ingest(await source.image(row["storage_path"]), row["friend_name"])
     except ValueError as exc:
-        # The photo itself: not an image we can read
-        log.warning("retro photo unusable: %s", exc)
-        mark(db_path, row["key"], failed=True)
+        # The photo itself: gone, too large, or not an image we can read
+        log.warning("retro photo unusable: %s", str(exc)[:80])
+        await asyncio.to_thread(mark, db_path, row["key"], failed=True)
         return False
-    mark(db_path, row["key"], "shown")
+    await asyncio.to_thread(mark, db_path, row["key"], "shown")
     return True
 
 
@@ -220,7 +240,7 @@ async def worker(settings, db_path: Path, stop: asyncio.Event, ingest: Callable[
                 if queued:
                     log.info("retro: %d new photo(s) queued", queued)
                 failures = 0
-            if mono >= next_delivery and not is_night(frame_settings(), settings.frame_tz, now()):
+            if mono >= next_delivery and not is_night(await asyncio.to_thread(frame_settings), settings.frame_tz, now()):
                 if await deliver(source, db_path, ingest) is not None:
                     next_delivery = mono + DELIVER_EVERY.total_seconds()
         except Exception as exc:
@@ -233,7 +253,8 @@ async def worker(settings, db_path: Path, stop: asyncio.Event, ingest: Callable[
             if failures >= ALERT_AFTER and (last_alert is None or now() - last_alert > ALERT_EVERY):
                 last_alert = now()
                 await alert(settings, "athena: Retro not working",
-                            "The hub couldn't read friends' Retro posts for a while. The Retro sign-in may have expired: "
-                            "whoever set it up can run scripts/retro_login.py again and update ATHENA_RETRO_REFRESH_TOKEN.")
+                            f"The hub couldn't read friends' Retro posts for a while ({type(exc).__name__}). If it keeps "
+                            "happening the Retro sign-in may have expired: whoever set it up can run scripts/retro_login.py "
+                            "again and update ATHENA_RETRO_REFRESH_TOKEN.")
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=tick)

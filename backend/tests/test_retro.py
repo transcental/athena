@@ -109,6 +109,22 @@ def test_first_run_is_remembered_even_when_old_rows_are_pruned(tmp_path):
     assert states(path) == {"u1/2026_49/m2": "queued"}
 
 
+def test_a_quiet_friends_old_posts_are_never_shown_again_and_again(tmp_path):
+    path = db_path(tmp_path)
+    # Their latest posts are months old, so every fetch lists the same ones
+    old = [(post(1, timedelta(days=70)), "Sam on Retro"), (post(2, timedelta(days=20)), "Sam on Retro")]
+    retro.queue_posts(path, [(post(9, timedelta(hours=1), uid="u2"), "Alex on Retro")], NOW)  # not the first run
+    for day in range(0, 200, 1):
+        at = NOW + timedelta(days=day)
+        assert retro.queue_posts(path, old, at) == 0
+    assert {k: v for k, v in states(path).items() if k.startswith("u1/")} == {"u1/2026_49/m1": "skipped", "u1/2026_49/m2": "skipped"}
+
+
+def test_millisecond_timestamps_are_read_as_seconds():
+    [p] = retro.photo_posts("u1", "w", [{"id": "a", "cloudId": "a.jpg", "uploadedAt": 1_765_000_000_000}])
+    assert p.posted_at == 1_765_000_000.0
+
+
 def test_backlog_keeps_the_newest(tmp_path):
     path = db_path(tmp_path)
     found = [(post(n, timedelta(minutes=n)), "Sam on Retro") for n in range(retro.MAX_QUEUED + 5)]
@@ -148,6 +164,23 @@ def test_unreadable_photo_is_given_up_after_a_few_tries(client, settings):
     assert states(path)["u1/2026_49/m1"] == "failed"
 
 
+def test_a_gone_photo_is_given_up_and_the_queue_moves_on(client, settings):
+    path = Path(settings.data_dir) / "hub.db"
+    source = FakeSource([post(1, timedelta(hours=2)), post(2, timedelta(hours=1))])
+    retro.queue_posts(path, asyncio.run(source.fetch()), NOW)
+
+    async def image(storage_path):
+        if storage_path.endswith("m1.jpg"):
+            raise retro.PostUnavailable("unavailable")
+        return jpeg_bytes((800, 600))
+
+    source.image = image
+    for _ in range(retro.MAX_ATTEMPTS):
+        assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external) is False
+    assert client.portal.call(retro.deliver, source, path, client.app.state.ingest_external) is True
+    assert states(path) == {"u1/2026_49/m1": "failed", "u1/2026_49/m2": "shown"}
+
+
 def test_retro_trouble_never_costs_a_post(client, settings):
     path = Path(settings.data_dir) / "hub.db"
     source = FakeSource([post(1, timedelta(hours=1))], image=retro.SourceError("timeout"))
@@ -158,12 +191,13 @@ def test_retro_trouble_never_costs_a_post(client, settings):
     assert states(path)["u1/2026_49/m1"] == "queued"
 
 
-def test_retro_display_copies_dont_push_out_household_ones(tmp_path):
+@pytest.mark.parametrize("retro_rows", [3, immich.KEEP_RETRO_DISPLAY + 3])
+def test_retro_display_copies_dont_push_out_household_ones(tmp_path, retro_rows):
     settings = Settings(data_dir=tmp_path, keep_display=2)
     path = db_path(tmp_path)
-    old = (NOW - timedelta(days=2)).isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
     with db.closing(db.connect(path)) as c:
-        for seq, source in enumerate(["app", "app"] + ["retro"] * (immich.KEEP_RETRO_DISPLAY + 3)):
+        for seq, source in enumerate(["app", "app"] + ["retro"] * retro_rows):
             f = tmp_path / f"{seq}.jpg"
             f.write_bytes(b"x")
             c.execute("INSERT INTO photos (id, seq, sha1, client_id, source, mime, bytes, received_at, display_path, immich_status)"
@@ -174,7 +208,9 @@ def test_retro_display_copies_dont_push_out_household_ones(tmp_path):
         kept = {r["id"]: r["source"] for r in c.execute("SELECT id, source FROM photos WHERE display_path IS NOT NULL")}
     assert [k for k, s in kept.items() if s == "app"] == ["p0", "p1"]
     retro_kept = [k for k, s in kept.items() if s == "retro"]
-    assert len(retro_kept) == immich.KEEP_RETRO_DISPLAY and "p2" not in retro_kept
+    # The day-old rule (p2 is two days old) and the newest-10 cap each apply on their own
+    assert "p2" not in retro_kept
+    assert len(retro_kept) == min(retro_rows - 1, immich.KEEP_RETRO_DISPLAY)
 
 
 # ---- Worker ----
@@ -275,6 +311,29 @@ def test_a_stuck_child_is_killed_when_the_hub_stops():
         return time.monotonic() - started
 
     assert asyncio.run(run()) < 5
+
+
+def test_child_exit_code_for_a_gone_photo():
+    source = retro.ChildSource("rt", asyncio.Event(), command=[sys.executable, "-c", f"import sys; sys.exit({retro.EXIT_UNAVAILABLE})"])
+    with pytest.raises(retro.PostUnavailable):
+        asyncio.run(source.image("media/u1/w/m.jpg"))
+
+
+def test_a_cancelled_call_kills_its_child(tmp_path):
+    marker = tmp_path / "alive"
+    script = f"import time, pathlib; time.sleep(1.5); pathlib.Path({str(marker)!r}).write_text('still here')"
+
+    async def run():
+        source = retro.ChildSource("rt", asyncio.Event(), command=[sys.executable, "-c", script])
+        task = asyncio.create_task(source.fetch())
+        await asyncio.sleep(0.5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(2)
+
+    asyncio.run(run())
+    assert not marker.exists()
 
 
 def test_a_stuck_child_times_out(monkeypatch):

@@ -12,7 +12,7 @@ import os
 import sys
 from urllib.parse import quote
 
-from .retro import MAX_IMAGE_BYTES, display_name, photo_posts
+from .retro import EXIT_UNAVAILABLE, MAX_IMAGE_BYTES, display_name, photo_posts
 
 
 def fetch(retro, field_filter) -> list[dict]:
@@ -34,12 +34,15 @@ def image(retro, storage_path: str) -> bytes:
     import requests
     url = f"https://firebasestorage.googleapis.com/v0/b/retro-media-multi/o/{quote(storage_path, safe='')}?alt=media"
     with requests.get(url, headers=retro.get_auth_header(), timeout=60, stream=True) as r:
+        # Deleted, or the friend took their key back: that photo is gone, Retro itself is fine
+        if r.status_code in (403, 404):
+            raise SystemExit(EXIT_UNAVAILABLE)
         r.raise_for_status()
         data = bytearray()
         for chunk in r.iter_content(64 * 1024):
             data += chunk
             if len(data) > MAX_IMAGE_BYTES:
-                raise SystemExit(3)
+                raise SystemExit(EXIT_UNAVAILABLE)
         return bytes(data)
 
 
