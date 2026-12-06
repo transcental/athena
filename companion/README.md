@@ -117,7 +117,7 @@ uploaded as workflow artifacts.
   build is signed with the upload key and kept nowhere unless it goes to Play. **Play internal testing** is manual:
   Actions → companion-android → Run workflow → tick "Upload this build to Play internal testing"; the same job
   uploads the bundle straight from its build output.
-- **`.github/workflows/companion-ios.yml`** (macOS 26 runner, free for public repos): install, typecheck, tests
+- **`.github/workflows/companion-ios.yml`** (`xcode-27` runner, free for public repos): install, typecheck, tests
   (including `npm run test:share`), prebuild. With the App Store Connect secrets, a push to `main` or a manual run
   archives a signed build and uploads it to **TestFlight**; a second job (Linux) waits for Apple to process it, adds
   it to the external tester group and submits it for Beta App Review (`scripts/testflight-distribute.mjs`). Otherwise
