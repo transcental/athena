@@ -12,6 +12,8 @@ dependencies = [
     "python-multipart==0.0.34",
     "httpx==0.29.0",
     "webauthn==3.0.1",
+    # Fernet, for people's own Immich keys at rest (already locked through webauthn)
+    "cryptography==51.0.1",
 ]
 
 [dependency-groups]

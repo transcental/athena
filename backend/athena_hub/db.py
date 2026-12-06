@@ -93,6 +93,17 @@ MIGRATIONS = [
     );
     CREATE INDEX updates_latest ON updates (platform, runtime_version, created_at);
     """,
+    # Photos in the frame's stock AiMOR app, which the frame lists and uploads so admins can add them to Immich.
+    # photo_id links the photos row made when one was added. People may also set their own Immich API key,
+    # stored Fernet-encrypted with ATHENA_SECRETS_KEY. Frames need the new scope; frozen like the earlier one.
+    """
+    UPDATE clients SET scopes = '["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read", "aimor:write"]' WHERE kind = 'frame';
+    CREATE TABLE aimor_photos (
+        sha1 TEXT PRIMARY KEY, name TEXT NOT NULL, bytes INTEGER NOT NULL, mime TEXT, original_path TEXT, thumb_path TEXT,
+        reported_at TEXT NOT NULL, uploaded_at TEXT, photo_id TEXT
+    );
+    ALTER TABLE people ADD COLUMN immich_key_enc TEXT;
+    """,
 ]
 
 

@@ -1,4 +1,5 @@
-"""Uploads originals to the Immich album in the background, with leases and backoff."""
+"""Uploads originals to the Immich album in the background, with leases and backoff. A photo from someone who set
+their own Immich API key goes to their account (and still into the household album); anyone else's uses the household key."""
 import asyncio
 import json
 import logging
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import httpx
 
-from . import db
+from . import db, secretbox
 from .auth import iso, now
 from .notify import alert
 
@@ -19,6 +20,39 @@ MAX_ATTEMPTS = 20
 
 class Permanent(Exception):
     """An upload that retrying won't fix."""
+
+
+class PersonalKeyUnreadable(Exception):
+    """The sender's own Immich key can't be decrypted. Retried with backoff; never sent with the household key instead."""
+
+
+def client_for(key: str, transport=None, timeout: float = 120) -> httpx.AsyncClient:
+    """One client per API key, so a person's key never sits in a client shared with anyone else's uploads."""
+    return httpx.AsyncClient(transport=transport, timeout=timeout, headers={"x-api-key": key, "Accept": "application/json",
+                                                                            "User-Agent": "athena-hub/0.1"})
+
+
+class KeyCheck(Exception):
+    """Why a personal key was refused: invalid_key, album_not_shared or immich_unreachable."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+async def check_key(settings, key: str, transport=None) -> None:
+    """A person's key must be a working Immich key that can see the household album. Raises KeyCheck."""
+    async with client_for(key, transport, timeout=10) as client:
+        for path, refused in (("/api/users/me", "invalid_key"),
+                              (f"/api/albums/{settings.immich_album_id}?withoutAssets=true", "album_not_shared")):
+            try:
+                r = await client.get(f"{settings.immich_url}{path}")
+            except httpx.HTTPError:
+                raise KeyCheck("immich_unreachable") from None
+            if r.status_code >= 500:
+                raise KeyCheck("immich_unreachable")
+            if r.status_code != 200:
+                raise KeyCheck(refused)
 
 
 async def worker(settings, db_path: Path, stop: asyncio.Event) -> None:
@@ -43,22 +77,31 @@ async def worker(settings, db_path: Path, stop: asyncio.Event) -> None:
 def claim(db_path: Path):
     with db.closing(db.connect(db_path)) as conn, db.transaction(conn):
         t = iso(now())
+        # The sender's own encrypted key comes along, if they set one
         row = conn.execute(
-            "SELECT * FROM photos WHERE immich_status = 'pending' AND original_path IS NOT NULL"
-            " AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND (lease_until IS NULL OR lease_until < ?)"
-            " ORDER BY seq LIMIT 1", (t, t)).fetchone()
+            "SELECT p.*, pe.immich_key_enc FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
+            " WHERE p.immich_status = 'pending' AND p.original_path IS NOT NULL"
+            " AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= ?) AND (p.lease_until IS NULL OR p.lease_until < ?)"
+            " ORDER BY p.seq LIMIT 1", (t, t)).fetchone()
         if row:
             conn.execute("UPDATE photos SET lease_until = ? WHERE id = ?", (iso(now() + timedelta(minutes=5)), row["id"]))
         return row
 
 
 async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.Event | None = None) -> None:
-    async with httpx.AsyncClient(transport=transport, timeout=120, headers={"x-api-key": settings.immich_upload_key, "Accept": "application/json",
-                                                       "User-Agent": "athena-hub/0.1"}) as client:
+    async with client_for(settings.immich_upload_key, transport) as household:
         while (stop is None or not stop.is_set()) and (row := claim(db_path)) is not None:
             try:
-                asset_id = row["immich_asset_id"] or await upload(client, settings, db_path, row)
-                await add_to_album(client, settings, asset_id)
+                if row["immich_key_enc"]:
+                    # Their own account: upload and album add both as them, in a client of its own
+                    try:
+                        key = secretbox.decrypt(settings.secrets_key, row["immich_key_enc"])
+                    except secretbox.Unreadable:
+                        raise PersonalKeyUnreadable() from None
+                    async with client_for(key, transport) as personal:
+                        asset_id = await send(personal, settings, db_path, row)
+                else:
+                    asset_id = await send(household, settings, db_path, row)
                 with db.closing(db.connect(db_path)) as conn:
                     conn.execute("UPDATE photos SET immich_status='uploaded', immich_asset_id=?, uploaded_at=?, lease_until=NULL,"
                                  " last_error=NULL WHERE id=?", (asset_id, iso(now()), row["id"]))
@@ -66,7 +109,7 @@ async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.
             except Exception as exc:
                 attempts = row["attempts"] + 1
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                code = status or type(exc).__name__
+                code = "personal_key_unreadable" if isinstance(exc, PersonalKeyUnreadable) else (status or type(exc).__name__)
                 # 4xx other than timeouts and rate limits, a missing file, or too many tries: give up on this photo
                 permanent = (isinstance(exc, (Permanent, FileNotFoundError)) or (status and 400 <= status < 500 and status not in (408, 429))
                              or attempts >= MAX_ATTEMPTS)
@@ -76,6 +119,12 @@ async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.
                                   "failed" if permanent else "pending", row["id"]))
                 log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": str(code)[:40], "permanent": bool(permanent)}))
                 return
+
+
+async def send(client, settings, db_path: Path, row) -> str:
+    asset_id = row["immich_asset_id"] or await upload(client, settings, db_path, row)
+    await add_to_album(client, settings, asset_id)
+    return asset_id
 
 
 async def upload(client, settings, db_path: Path, row) -> str:

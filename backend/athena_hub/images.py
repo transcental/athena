@@ -88,12 +88,28 @@ def clean_jpeg(im, quality=85) -> bytes:
     return out.getvalue()
 
 
-def thumbnail(path, width=480) -> bytes:
-    """A small copy of a display copy for the dashboard's grid. Display copies are already clean, so this is only a resize."""
-    with Image.open(path, formats=["JPEG"]) as im:
+def thumbnail(path, width=480, formats=("JPEG",)) -> bytes:
+    """A small clean JPEG for the dashboard's grid: of a display copy (already clean, so only a resize), or with
+    formats=None of an original, such as an AiMOR photo (upright, and with the same pixel limits as uploads)."""
+    with Image.open(path, formats=list(formats) if formats else None) as im:
+        check_pixels(im)
+        orientation = im.getexif().get(0x0112, 1)
         im.draft("RGB", (width, width * 2))
         im.thumbnail((width, width * 2), Image.Resampling.LANCZOS)
-        return clean_jpeg(im.convert("RGB"), quality=80)
+        small = im.convert("RGB")
+        if orientation != 1:
+            small.getexif()[0x0112] = orientation
+            small = ImageOps.exif_transpose(small)
+        return clean_jpeg(small, quality=80)
+
+
+def capture_time(path) -> str | None:
+    """EXIF DateTimeOriginal of a file, without decoding its pixels."""
+    try:
+        with Image.open(path) as im:
+            return taken_at(im.getexif())
+    except Exception:
+        return None
 
 
 def screenshot_copy(raw: bytes) -> bytes:

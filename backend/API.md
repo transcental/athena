@@ -10,7 +10,7 @@ Base URL: the hub's public URL (`ATHENA_PUBLIC_URL`). All bodies are JSON unless
 | Phone (companion app) | `Authorization: Bearer ath_phone_…` | `photos:upload`, `calendar:write`, `feedback:write`, `me` |
 | Browser (web dashboard) | `athena_session` cookie (Secure, HttpOnly, SameSite=Strict) + header `X-Athena: 1` on every state-changing request | `photos:upload`, `feedback:write`, `me`, `dashboard` |
 | Visitor (`/p`) | `Authorization: Bearer ath_web_…` (24 h, 50 uploads) | `photos:upload` |
-| Frame | `Authorization: Bearer ath_frame_…` | `inbox:read`, `inbox:hide`, `agenda:read`, `pairing:create`, `settings:read` |
+| Frame | `Authorization: Bearer ath_frame_…` | `inbox:read`, `inbox:hide`, `agenda:read`, `pairing:create`, `settings:read`, `aimor:write` |
 | Quick Share receiver | `Authorization: Bearer ath_receiver_…` | `photos:upload` |
 | Feedback agent | `Authorization: Bearer ath_agent_…` | `feedback:read`, `feedback:ack`, `feedback:status` |
 | Update publisher (CI) | `Authorization: Bearer ath_publisher_…` | `updates:publish` |
@@ -53,7 +53,9 @@ id from `python -m athena_hub.admin clients` or the dashboard's You tab, then se
 
 ## People and their things
 
-- `GET /v1/me` (phone, browser) → `{clientId, deviceName, person, isAdmin}`; `PATCH /v1/me`; `DELETE /v1/me` (unpair).
+- `GET /v1/me` (phone, browser) → `{clientId, deviceName, person, isAdmin, immichKey: {available, set}}`; `PATCH /v1/me`;
+  `DELETE /v1/me` (unpair). `immichKey.available` is true when the hub can take personal Immich keys (below);
+  `set` says whether the caller's person has one. The key itself is never returned.
 - `POST /v1/photos` (phone, browser, visitor, receiver): raw image body, optional `Idempotency-Key` →
   201 `{id, seq, sha1}`. A client's uploads are handled one at a time: a request that arrives while another from the same
   client is in flight waits its turn (up to 60 s, then 429 `one_at_a_time` with `Retry-After`). A repeated
@@ -66,6 +68,33 @@ id from `python -m athena_hub.admin clients` or the dashboard's You tab, then se
 - `GET /v1/me/feedback` (phone, browser) → `{items: [{id, receivedAt, category, text, status, statusNote, statusUpdatedAt}]}`
   for the caller's person. `status`: `received` → `triaged` → `building` → `shipped`, or `declined`.
 
+### Personal Immich key
+
+Anyone can set their own Immich API key. Photos their person sends (from any of their devices) are then uploaded with
+it, so they land in their own Immich account, and are added to the household album with it too. Everyone else's
+photos keep using the household key (`ATHENA_IMMICH_UPLOAD_KEY`).
+
+Needs `ATHENA_SECRETS_KEY`, a Fernet key (`python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`),
+as well as the Immich settings. Keys are stored encrypted with it (`people.immich_key_enc`) and are never returned,
+logged or put in an error. The hub refuses to start if `ATHENA_SECRETS_KEY` is set but isn't a Fernet key. Changing it
+makes the stored keys unreadable: photos from those people then wait with `last_error` `personal_key_unreadable`
+(retried with the usual backoff, then failed after 20 tries; never sent with the household key instead) until they
+set their key again.
+
+- `PUT /v1/me/immich-key` (phone, browser) `{key}` (1–200 printable characters, trimmed) → `{immichKey: {available, set}}`.
+  The hub checks the key with Immich first, with a 10 s timeout: `GET /api/users/me` must answer 200, and
+  `GET /api/albums/<household album>` must answer 200 (the household album has to be shared with that account, with
+  permission to add photos).
+  - 422 `invalid_key` (Immich refused the key), `album_not_shared` (the key works but can't see the album),
+    `invalid_request` (empty, too long or not printable). 502 `immich_unreachable` (Immich down or answering 5xx).
+  - 400 `no_person` for a client without a person. 503 `not_configured` without `ATHENA_SECRETS_KEY` or Immich.
+  - 10 checks per hour per client, then 429 `rate_limited`.
+- `DELETE /v1/me/immich-key` (phone, browser) → 204. 400 `no_person` for a client without a person.
+
+The key needs the Immich permissions `user.read`, `album.read`, `asset.upload` and `albumAsset.create` (or all).
+Only the first two can be checked when it is set; a key without upload rights fails at the first upload (a 403
+from Immich, which fails that photo for good, like any other 4xx).
+
 ## Admin (browser or phone of an admin)
 
 Non-admins get 403 `forbidden`.
@@ -75,6 +104,15 @@ Non-admins get 403 `forbidden`.
 - `POST /v1/admin/clients/{id}/revoke` → 204 (404 for an unknown id). Also ends that client's sessions, deletes its
   passkeys and calendars, and voids a frame's live pairing codes.
 - `GET /v1/admin/frame-settings`, `PUT /v1/admin/frame-settings` → the frame settings object below.
+- `GET /v1/admin/aimor` → `{items: [{sha1, name, bytes, thumbUrl, immich: null|pending|uploaded|failed}]}`: the photos
+  in the frame's AiMOR app that the hub has a copy of. Newly reported first, then in the frame's order (newest file
+  first). `immich` is the status of the Immich upload once one was added, else null.
+- `GET /v1/admin/aimor/{sha1}/thumb.jpg` → a 480 px JPEG (no metadata). 404 `not_found`.
+- `POST /v1/admin/aimor/{sha1}/immich` → 201 `{photoId, immich: "pending"}`. Copies the original into the Immich upload
+  queue as a photo of the admin's (`source` `aimor`, the admin's client and person, so a personal Immich key of theirs
+  is used). It has no display copy, so it never shows in the frame's inbox. Adding one that was already added → 200
+  with its current status. 404 `not_found` (unknown, or the hub has no copy), 503 `not_configured` (no Immich),
+  507 `low_disk`. Audited as `aimor_immich`.
 
 ## Frame
 
@@ -82,6 +120,17 @@ Non-admins get 403 `forbidden`.
 - `GET /v1/frame/photos/{seq}.jpg`, `POST /v1/frame/photos/{seq}/hide`.
 - `GET /v1/frame/calendar?start=&end=`.
 - `GET /v1/frame/settings` → frame settings. The frame overlays these on its pushed config every few minutes.
+- `PUT /v1/frame/aimor` `{items: [{sha1, name, bytes}]}` → `{missing: [sha1]}`. The frame's full list of AiMOR photos
+  (at most 2000; body cap 1 MB). `sha1` is 40 hex characters (stored lower-case), `name` ≤ 255 characters (stored as
+  its base name, control characters removed, ≤ 120), `bytes` ≥ 1. Photos not listed before are recorded. Photos no
+  longer listed are forgotten along with their files, except ones added to Immich: those keep their row (and the
+  link to the upload) and lose only the files. `missing` is the listed photos the hub has no copy of, in list order.
+  422 `too_large` if an item is over the upload limit (40 MB); 422 `invalid_request` for anything else malformed.
+- `PUT /v1/frame/aimor/{sha1}`: raw image body → 201 `{sha1}`, or 200 if the hub already has it (the body isn't read).
+  Stored as `<data>/aimor/<sha1>.<ext>` with a 480 px JPEG thumbnail. One at a time per frame, like photo uploads.
+  - 400 `bad_sha1` (not 40 lower-case hex), `hash_mismatch` (the body's SHA-1 isn't `sha1`). 404 `not_listed` (not in
+    the last list). 413 `too_large` (over 40 MB; this route's body cap is 41 MB). 415 `unsupported_type`.
+    422 `unreadable_image` / `too_many_pixels`. 507 `low_disk`. Nothing is kept on a failure.
 
 Frame settings object (every field optional; missing = keep the frame's own config):
 

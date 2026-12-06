@@ -40,6 +40,12 @@ const MESSAGES = {
   low_disk: "The hub is short of space. Tell Amber.",
   forbidden: "Only admins can do that.",
   invalid_request: "Something in that wasn't accepted. Check it and try again.",
+  not_configured: "The hub isn't set up for that yet. Tell Amber.",
+  no_person: "This browser isn't linked to a person.",
+  invalid_key: "Immich didn't accept that key. Check you copied all of it.",
+  album_not_shared: "That key works, but your account can't see the household album. Ask Amber to share it with you.",
+  immich_unreachable: "Couldn't reach Immich. Try again in a bit.",
+  not_found: "That photo is gone.",
 };
 
 async function errorText(res) {
@@ -68,13 +74,13 @@ function show(view) {
 }
 
 function openTab(tab) {
-  if (!state.me.isAdmin && (tab === "devices" || tab === "frame")) tab = "photos";
+  if (!state.me.isAdmin && ["devices", "frame", "aimor"].includes(tab)) tab = "photos";
   state.tab = tab;
   for (const b of document.querySelectorAll("#tabs button")) {
     if (b.dataset.tab === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   }
   show(tab);
-  ({ photos: loadPhotos, feedback: loadFeedback, devices: loadDevices, frame: loadFrame, account: showAccount })[tab]();
+  ({ photos: loadPhotos, feedback: loadFeedback, devices: loadDevices, frame: loadFrame, aimor: loadAimor, account: showAccount })[tab]();
 }
 
 function signedIn(me) {
@@ -406,6 +412,39 @@ async function saveFrame(event) {
   loadFrame();
 }
 
+// ---- AiMOR photos (admin) ---------------------------------------------------------------
+
+async function loadAimor() {
+  const res = await api("/v1/admin/aimor");
+  if (!res.ok) { toast(await errorText(res), true); return; }
+  const { items } = await res.json();
+  $("aimor-empty").classList.toggle("hidden", items.length > 0);
+  $("aimor-grid").replaceChildren(...items.map(aimorTile));
+}
+
+function aimorTile(p) {
+  const img = el("img", { src: p.thumbUrl, alt: p.name, loading: "lazy", decoding: "async" });
+  const thumb = el("div", { class: "thumb" }, img);
+  img.addEventListener("error", () => thumb.replaceChildren("No preview"));
+  const [label, tone] = p.immich ? (IMMICH[p.immich] || [p.immich, ""]) : ["Not in Immich", ""];
+  const add = p.immich ? null : el("button", { type: "button", class: "small", text: "Add to Immich", onclick: (e) => addToImmich(p, e.currentTarget) });
+  return el("figure", { class: "tile" }, thumb,
+            el("figcaption", {}, el("div", { class: "meta" }, el("span", { class: `chip ${tone}`, text: label }),
+                                    el("span", { class: "name", text: p.name })), add));
+}
+
+async function addToImmich(p, button) {
+  button.disabled = true;
+  try {
+    const res = await api(`/v1/admin/aimor/${encodeURIComponent(p.sha1)}/immich`, { method: "POST" });
+    if (!res.ok) { toast(await errorText(res), true); return; }
+    toast("Added. It's on its way to Immich.");
+    loadAimor();
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // ---- Account ----------------------------------------------------------------------------
 
 function showAccount() {
@@ -413,6 +452,42 @@ function showAccount() {
   // The person id is what ATHENA_ADMIN_PERSONS takes
   const person = state.me.person ? ` · person ${state.me.person.id}` : "";
   $("account-device").textContent = `This browser: ${state.me.deviceName}${person}` + (state.me.isAdmin ? " · admin" : "");
+  showImmichKey(state.me.immichKey);
+}
+
+// The key itself never comes back from the hub: only whether one is set
+function showImmichKey(key) {
+  const available = Boolean(key && key.available);
+  $("immich-form").classList.toggle("hidden", !available);
+  if (!available) return;
+  state.me.immichKey = key;
+  $("immich-state").textContent = key.set ? "Your key is set: photos you send go to your Immich account." : "No key set: photos you send are saved with the household's account.";
+  $("immich-remove").classList.toggle("hidden", !key.set);
+}
+
+async function saveImmichKey(event) {
+  event.preventDefault();
+  const input = $("immich-key");
+  const button = $("immich-form").querySelector("button[type=submit]");
+  button.disabled = true;
+  toast("Checking the key with Immich…");
+  try {
+    const res = await api("/v1/me/immich-key", { method: "PUT", json: { key: input.value.trim() } });
+    if (!res.ok) { toast(await errorText(res), true); return; }
+    input.value = "";
+    showImmichKey((await res.json()).immichKey);
+    toast("Saved. Photos you send now go to your Immich account.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function removeImmichKey() {
+  if (!confirm("Remove your Immich key? Photos you send are then saved with the household's account.")) return;
+  const res = await api("/v1/me/immich-key", { method: "DELETE" });
+  if (!res.ok) { toast(await errorText(res), true); return; }
+  showImmichKey({ ...state.me.immichKey, set: false });
+  toast("Key removed.");
 }
 
 async function logout() {
@@ -472,6 +547,8 @@ $("photo-files").addEventListener("change", (e) => { const files = [...e.target.
 $("feedback-form").addEventListener("submit", sendFeedback);
 $("frame-form").addEventListener("submit", saveFrame);
 $("account-passkey").addEventListener("click", registerPasskey);
+$("immich-form").addEventListener("submit", saveImmichKey);
+$("immich-remove").addEventListener("click", removeImmichKey);
 $("account-logout").addEventListener("click", logout);
 $("account-unpair").addEventListener("click", unpair);
 for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => openTab(b.dataset.tab));

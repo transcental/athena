@@ -17,6 +17,7 @@
       <button type="button" data-tab="feedback">Feedback</button>
       <button type="button" data-tab="devices" class="admin-only">Devices</button>
       <button type="button" data-tab="frame" class="admin-only">Frame</button>
+      <button type="button" data-tab="aimor" class="admin-only">AiMOR</button>
       <button type="button" data-tab="account">You</button>
     </nav>
   </div>
@@ -157,6 +158,14 @@
     </form>
   </section>
 
+  <section id="view-aimor" class="hidden">
+    <h1>AiMOR photos</h1>
+    <p class="muted">Photos in the frame's own AiMOR app. Add any of them to Immich: they go to the shared album as yours.
+      The frame sends new ones every half hour.</p>
+    <p class="muted hidden" id="aimor-empty">Nothing yet. The frame hasn't sent any AiMOR photos.</p>
+    <div id="aimor-grid" class="grid"></div>
+  </section>
+
   <section id="view-account" class="hidden">
     <h1 id="account-name">You</h1>
     <p class="muted" id="account-device"></p>
@@ -165,6 +174,17 @@
       <p class="muted">Add a passkey to log in on this device, or on one your passwords don't sync to.</p>
       <button type="button" id="account-passkey" class="secondary">Add a passkey</button>
     </div>
+    <form class="card hidden" id="immich-form" autocomplete="off">
+      <h2>Immich</h2>
+      <p class="muted">Add your own Immich API key and the photos you send go to your Immich account, and still to the
+        household album. The household album must be shared with your account first.</p>
+      <p class="muted" id="immich-state"></p>
+      <label>Your Immich API key
+        <input id="immich-key" type="password" maxlength="200" required autocomplete="off" spellcheck="false" placeholder=" ">
+      </label>
+      <button type="submit">Save key</button>
+      <button type="button" id="immich-remove" class="danger hidden">Remove key</button>
+    </form>
     <button type="button" id="account-logout" class="secondary">Log out</button>
     <button type="button" id="account-unpair" class="danger">Remove this browser</button>
   </section>

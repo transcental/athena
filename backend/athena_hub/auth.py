@@ -9,7 +9,7 @@ SCOPES = {
     "phone": ["photos:upload", "calendar:write", "feedback:write", "me"],
     "browser": ["photos:upload", "feedback:write", "me", "dashboard"],
     "web": ["photos:upload"],
-    "frame": ["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read"],
+    "frame": ["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read", "aimor:write"],
     "receiver": ["photos:upload"],
     "agent": ["feedback:read", "feedback:ack", "feedback:status"],
     # CI publishing over-the-air updates for the companion app

@@ -12,6 +12,8 @@ class Settings:
     immich_url: str = ""
     immich_album_id: str = ""
     immich_upload_key: str = field(default="", repr=False)
+    # Fernet key that encrypts people's own Immich API keys at rest. Personal keys are off without it.
+    secrets_key: str = field(default="", repr=False)
     # Alerts go to Signal through a signal-cli-rest-api bot
     signal_url: str = ""
     signal_token: str = field(default="", repr=False)
@@ -55,6 +57,11 @@ class Settings:
     def immich_enabled(self) -> bool:
         return bool(self.immich_url and self.immich_album_id and self.immich_upload_key)
 
+    @property
+    def personal_keys_enabled(self) -> bool:
+        """People can set their own Immich API key: needs Immich and the secrets key."""
+        return bool(self.immich_enabled and self.secrets_key)
+
 
 def from_env() -> Settings:
     env = os.environ.get
@@ -65,6 +72,7 @@ def from_env() -> Settings:
         immich_url=env("ATHENA_IMMICH_URL", "").rstrip("/"),
         immich_album_id=env("ATHENA_IMMICH_ALBUM_ID", ""),
         immich_upload_key=env("ATHENA_IMMICH_UPLOAD_KEY", ""),
+        secrets_key=env("ATHENA_SECRETS_KEY", "").strip(),
         signal_url=env("ATHENA_SIGNAL_URL", "").rstrip("/"),
         signal_token=env("ATHENA_SIGNAL_TOKEN", ""),
         signal_from=env("ATHENA_SIGNAL_FROM", ""),

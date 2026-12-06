@@ -24,7 +24,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, db, images, immich, web
+from . import auth, db, images, immich, secretbox, web
 from .config import Settings, from_env
 from .notify import alert
 
@@ -46,6 +46,7 @@ UPDATE_FILE_HEADERS = {"Cache-Control": "public, max-age=31536000, immutable", "
 # Sent with every manifest response, update or not (Expo Updates protocol v1)
 EXPO_HEADERS = {"expo-protocol-version": "1", "expo-sfv-version": "0", "cache-control": "private, max-age=0"}
 UPDATE_KEY_RE = re.compile(r"[0-9a-f]{64}")
+SHA1_RE = re.compile(r"[0-9a-f]{40}")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 # The expo-signature header value CI computes. It goes back out verbatim as a part header, so no stray quotes or newlines.
 SIGNATURE_RE = re.compile(r'sig="[A-Za-z0-9+/]+={0,2}", keyid="[A-Za-z0-9._-]{1,64}", alg="rsa-v1_5-sha256"')
@@ -66,9 +67,10 @@ class Redact(logging.Filter):
 MAX_WAITING_UPLOADS = 8
 # Request body caps, enforced before routing (so before auth and before anything is parsed)
 BODY_CAPS = {"/v1/photos": 41 * 1024 * 1024, "/v1/feedback": 6 * 1024 * 1024, "/v1/me/calendar-snapshot": 512 * 1024,
-             "/v1/updates": 1024 * 1024}
+             "/v1/updates": 1024 * 1024, "/v1/frame/aimor": 1024 * 1024}
 # Routes with a parameter in the path: (method, path, cap)
-PATTERN_BODY_CAPS = [("PUT", re.compile(r"/v1/updates/assets/[0-9a-f]{64}"), 50 * 1024 * 1024)]
+PATTERN_BODY_CAPS = [("PUT", re.compile(r"/v1/updates/assets/[0-9a-f]{64}"), 50 * 1024 * 1024),
+                     ("PUT", re.compile(r"/v1/frame/aimor/[0-9a-f]{40}"), 41 * 1024 * 1024)]
 DEFAULT_BODY_CAP = 64 * 1024
 
 
@@ -207,6 +209,26 @@ class MeUpdate(BaseModel):
     personName: str | None = Field(default=None, min_length=1, max_length=40)
 
 
+class ImmichKey(BaseModel):
+    key: str = Field(min_length=1, max_length=200)
+
+
+class AimorItem(BaseModel):
+    sha1: str = Field(pattern="^[0-9a-fA-F]{40}$")
+    # A file name on the frame; cleaned to its base name (≤ 120 characters) before it is stored
+    name: str = Field(max_length=255)
+    bytes: int = Field(ge=1)
+
+
+class AimorList(BaseModel):
+    items: list[AimorItem] = Field(max_length=2000)
+
+
+def aimor_name(value: str) -> str:
+    """Base name only, no control characters, at most 120 characters."""
+    return clean_name(re.split(r"[/\\]", value)[-1], 120)
+
+
 class SnapshotCalendar(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     name: str = Field(min_length=1, max_length=100)
@@ -243,7 +265,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or from_env()
     data = Path(settings.data_dir)
     db_path = data / "hub.db"
-    dirs = {name: data / name for name in ("tmp", "originals", "display", "feedback", "updates")}
+    dirs = {name: data / name for name in ("tmp", "originals", "display", "feedback", "updates", "aimor")}
 
     inbox_cond = asyncio.Condition()
     long_polls: dict[str, asyncio.Event] = {}
@@ -260,6 +282,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Update checks and update files need no auth either. A phone checks on launch and downloads only what changed.
     update_checks_by_ip = WindowLimit(60, 60)
     update_files_by_ip = WindowLimit(300, 3600)
+    # Each personal Immich key that's set is checked against Immich
+    immich_key_sets = WindowLimit(10, 3600)
     stop = asyncio.Event()
 
     @asynccontextmanager
@@ -271,6 +295,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f.unlink(missing_ok=True)
         for h in logging.getLogger().handlers + logging.getLogger("uvicorn.error").handlers:
             h.addFilter(Redact())
+        secretbox.check(settings.secrets_key)
         db.migrate(db_path)
         with db.closing(conn()) as c:
             check_admins(c, settings.admin_persons)
@@ -285,6 +310,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="athena-hub", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(BodyCap)
+    # Tests swap in an httpx.MockTransport for the calls that check a personal Immich key
+    app.state.immich_transport = None
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
@@ -600,11 +627,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---- Phones ---------------------------------------------------------------------
 
+    def immich_key_state(c, person_id) -> dict:
+        """Whether this person can set their own Immich key, and whether they have. Never the key itself."""
+        row = c.execute("SELECT immich_key_enc IS NOT NULL FROM people WHERE id = ?", (person_id,)).fetchone()
+        return {"available": settings.personal_keys_enabled, "set": bool(row and row[0])}
+
     @app.get("/v1/me")
     def me(client=Depends(require("me"))):
         with db.closing(conn()) as c:
             person = person_of(c, client["person_id"])
-        return {"clientId": client["id"], "deviceName": client["name"], "person": person, "isAdmin": is_admin(client)}
+            key = immich_key_state(c, client["person_id"])
+        return {"clientId": client["id"], "deviceName": client["name"], "person": person, "isAdmin": is_admin(client), "immichKey": key}
 
     @app.patch("/v1/me")
     def update_me(body: MeUpdate, client=Depends(require("me"))):
@@ -614,6 +647,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if body.personName and client["person_id"]:
                 c.execute("UPDATE people SET name = ? WHERE id = ?", (clean_name(body.personName, 40), client["person_id"]))
         return me(client)
+
+    @app.put("/v1/me/immich-key")
+    async def put_immich_key(body: ImmichKey, client=Depends(require("me"))):
+        """The caller's own Immich API key: photos they send then upload to their account (and the household album).
+        Checked against Immich first, then stored encrypted. Never returned, logged or echoed in an error."""
+        if not settings.personal_keys_enabled:
+            raise HTTPException(503, "not_configured")
+        if client["person_id"] is None:
+            raise HTTPException(400, "no_person")
+        key = body.key.strip()
+        if not key or not all(ch.isprintable() for ch in key):
+            raise HTTPException(422, "invalid_request")
+        if not immich_key_sets.hit(client["id"]):
+            raise HTTPException(429, "rate_limited", headers={"Retry-After": "600"})
+        try:
+            await immich.check_key(settings, key, transport=app.state.immich_transport)
+        except immich.KeyCheck as exc:
+            raise HTTPException(502 if exc.code == "immich_unreachable" else 422, exc.code) from None
+        sealed = secretbox.encrypt(settings.secrets_key, key)
+        with db.closing(conn()) as c, db.transaction(c):
+            c.execute("UPDATE people SET immich_key_enc = ? WHERE id = ?", (sealed, client["person_id"]))
+            auth.audit(c, client["id"], "immich_key_set", str(client["person_id"]))
+            return {"immichKey": immich_key_state(c, client["person_id"])}
+
+    @app.delete("/v1/me/immich-key", status_code=204)
+    def delete_immich_key(client=Depends(require("me"))):
+        if client["person_id"] is None:
+            raise HTTPException(400, "no_person")
+        with db.closing(conn()) as c, db.transaction(c):
+            if c.execute("UPDATE people SET immich_key_enc = NULL WHERE id = ? AND immich_key_enc IS NOT NULL",
+                         (client["person_id"],)).rowcount:
+                auth.audit(c, client["id"], "immich_key_clear", str(client["person_id"]))
+        return Response(status_code=204)
 
     @app.delete("/v1/me", status_code=204)
     def unpair(client=Depends(require("me"))):
@@ -968,6 +1034,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             auth.audit(c, client["id"], "frame_settings")
         return value
 
+    # ---- AiMOR photos (admin) -------------------------------------------------------
+
+    def aimor_row(c, sha1: str):
+        row = c.execute("SELECT * FROM aimor_photos WHERE sha1 = ?", (sha1,)).fetchone() if SHA1_RE.fullmatch(sha1) else None
+        if row is None:
+            raise HTTPException(404, "not_found")
+        return row
+
+    @app.get("/v1/admin/aimor")
+    def admin_aimor(client=Depends(require_admin)):
+        """The photos in the frame's AiMOR app that the hub has a copy of: newly seen first, then in the frame's order."""
+        with db.closing(conn()) as c:
+            rows = c.execute("SELECT a.sha1, a.name, a.bytes, p.immich_status FROM aimor_photos a LEFT JOIN photos p ON p.id = a.photo_id"
+                             " WHERE a.original_path IS NOT NULL ORDER BY a.reported_at DESC, a.rowid").fetchall()
+        return {"items": [{"sha1": r["sha1"], "name": r["name"], "bytes": r["bytes"], "thumbUrl": f"/v1/admin/aimor/{r['sha1']}/thumb.jpg",
+                           "immich": r["immich_status"]} for r in rows]}
+
+    @app.get("/v1/admin/aimor/{sha1}/thumb.jpg")
+    def admin_aimor_thumb(sha1: str, client=Depends(require_admin)):
+        with db.closing(conn()) as c:
+            row = aimor_row(c, sha1)
+        if not row["thumb_path"] or not Path(row["thumb_path"]).is_file():
+            raise HTTPException(404, "not_found")
+        return FileResponse(row["thumb_path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.post("/v1/admin/aimor/{sha1}/immich")
+    async def admin_aimor_to_immich(sha1: str, response: Response, client=Depends(require_admin)):
+        """Copies an AiMOR photo into the upload queue as the admin's own photo. It never reaches the frame's inbox
+        (it has no display copy). Adding one that was already added returns its status."""
+        with db.closing(conn()) as c:
+            row = aimor_row(c, sha1)
+            if row["photo_id"]:
+                status = c.execute("SELECT immich_status FROM photos WHERE id = ?", (row["photo_id"],)).fetchone()
+                response.status_code = 200
+                return {"photoId": row["photo_id"], "immich": status[0] if status else None}
+        if not settings.immich_enabled:
+            raise HTTPException(503, "not_configured")
+        if not row["original_path"] or not Path(row["original_path"]).is_file():
+            raise HTTPException(404, "not_found")
+        if shutil.disk_usage(data).free < settings.min_free_bytes:
+            raise HTTPException(507, "low_disk")
+        photo_id = "p_" + secrets.token_hex(8)
+        original = dirs["originals"] / f"{photo_id}.{images.EXTENSIONS.get(row['mime'], 'jpg')}"
+        stored = False
+        try:
+            await run_in_threadpool(shutil.copyfile, row["original_path"], original)
+            taken = await run_in_threadpool(images.capture_time, original)
+            with db.closing(conn()) as c, db.transaction(c):
+                # Another admin's click (or a sync dropping the photo) may have landed while this one copied
+                fresh = c.execute("SELECT photo_id FROM aimor_photos WHERE sha1 = ?", (sha1,)).fetchone()
+                if fresh is None:
+                    raise HTTPException(404, "not_found")
+                if fresh["photo_id"]:
+                    status = c.execute("SELECT immich_status FROM photos WHERE id = ?", (fresh["photo_id"],)).fetchone()
+                    response.status_code = 200
+                    return {"photoId": fresh["photo_id"], "immich": status[0] if status else None}
+                c.execute("INSERT INTO photos (id, seq, sha1, client_id, person_id, source, mime, bytes, received_at, taken_at,"
+                          " original_path, display_path, immich_status) VALUES (?,?,?,?,?,'aimor',?,?,?,?,?,NULL,'pending')",
+                          (photo_id, next_seq(c), sha1, client["id"], client["person_id"], row["mime"], row["bytes"],
+                           auth.iso(auth.now()), taken, str(original)))
+                c.execute("UPDATE aimor_photos SET photo_id = ? WHERE sha1 = ?", (photo_id, sha1))
+                auth.audit(c, client["id"], "aimor_immich", sha1)
+            stored = True
+        finally:
+            if not stored:
+                original.unlink(missing_ok=True)
+        response.status_code = 201
+        return {"photoId": photo_id, "immich": "pending"}
+
     # ---- Frame ----------------------------------------------------------------------
 
     @app.get("/v1/frame/settings")
@@ -1082,6 +1217,101 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                "end": {"dateTime": e.astimezone(tz).isoformat()}, "title": r["title"]})
         return JSONResponse({"people": [{"id": p["id"], "name": p["name"], "colour": p["colour"], "lastSyncedAt": p["synced"]} for p in people],
                              "events": events}, headers={"Cache-Control": "no-store"})
+
+    @app.put("/v1/frame/aimor")
+    def frame_aimor_list(body: AimorList, client=Depends(require("aimor:write"))):
+        """The frame's full list of AiMOR photos. New ones are recorded; ones no longer listed are forgotten with their
+        files, except those added to Immich, which keep their row (so the link stays) and lose only the files.
+        Returns the listed photos the hub has no original of, for the frame to upload."""
+        listed: dict[str, AimorItem] = {}
+        for item in body.items:
+            if item.bytes > settings.max_photo_bytes:
+                raise HTTPException(422, "too_large")
+            listed.setdefault(item.sha1.lower(), item)
+        stamp = auth.iso(auth.now())
+        gone: list[str] = []
+        with db.closing(conn()) as c, db.transaction(c):
+            stored = {r["sha1"]: r for r in c.execute("SELECT sha1, original_path, thumb_path, photo_id FROM aimor_photos")}
+            for sha1, item in listed.items():
+                if sha1 in stored:
+                    c.execute("UPDATE aimor_photos SET name = ? WHERE sha1 = ?", (aimor_name(item.name), sha1))
+                else:
+                    c.execute("INSERT INTO aimor_photos (sha1, name, bytes, reported_at) VALUES (?,?,?,?)",
+                              (sha1, aimor_name(item.name), item.bytes, stamp))
+            for sha1, row in stored.items():
+                if sha1 in listed:
+                    continue
+                gone += [p for p in (row["original_path"], row["thumb_path"]) if p]
+                if row["photo_id"]:
+                    c.execute("UPDATE aimor_photos SET original_path = NULL, thumb_path = NULL, mime = NULL, uploaded_at = NULL"
+                              " WHERE sha1 = ?", (sha1,))
+                else:
+                    c.execute("DELETE FROM aimor_photos WHERE sha1 = ?", (sha1,))
+            have = dict(c.execute("SELECT sha1, original_path FROM aimor_photos WHERE original_path IS NOT NULL").fetchall())
+        for path in gone:
+            Path(path).unlink(missing_ok=True)
+        return {"missing": [sha1 for sha1 in listed if not (path := have.get(sha1)) or not Path(path).is_file()]}
+
+    @app.put("/v1/frame/aimor/{sha1}", status_code=201)
+    async def frame_aimor_upload(sha1: str, request: Request, response: Response, client=Depends(require("aimor:write"))):
+        """The original of one listed AiMOR photo, named by the hex SHA-1 of its bytes. Sending one the hub has is a no-op."""
+        if not SHA1_RE.fullmatch(sha1):
+            raise HTTPException(400, "bad_sha1")
+        with db.closing(conn()) as c:
+            row = c.execute("SELECT original_path FROM aimor_photos WHERE sha1 = ?", (sha1,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "not_listed")
+        if row["original_path"] and Path(row["original_path"]).is_file():
+            response.status_code = 200
+            return {"sha1": sha1}
+        async with upload_turn(client["id"]):
+            if shutil.disk_usage(data).free < settings.min_free_bytes:
+                raise HTTPException(507, "low_disk")
+            tmp = dirs["tmp"] / secrets.token_hex(8)
+            original = thumb = None
+            stored = False
+            try:
+                digest, size, head = hashlib.sha1(), 0, b""
+                with tmp.open("wb") as f:
+                    async for chunk in request.stream():
+                        size += len(chunk)
+                        if size > settings.max_photo_bytes:
+                            raise HTTPException(413, "too_large")
+                        if len(head) < 16:
+                            head = (head + chunk)[:16]
+                        digest.update(chunk)
+                        f.write(chunk)
+                if digest.hexdigest() != sha1:
+                    raise HTTPException(400, "hash_mismatch")
+                mime = images.sniff(head)
+                if mime is None:
+                    raise HTTPException(415, "unsupported_type")
+                async with decode_slots:
+                    try:
+                        jpeg = await run_in_threadpool(images.thumbnail, tmp, 480, None)
+                    except (images.TooManyPixels, Image.DecompressionBombError, Image.DecompressionBombWarning):
+                        raise HTTPException(422, "too_many_pixels")
+                    except Exception:
+                        raise HTTPException(422, "unreadable_image")
+                original = dirs["aimor"] / f"{sha1}.{images.EXTENSIONS[mime]}"
+                thumb = dirs["aimor"] / f"{sha1}.thumb.jpg"
+                # Two uploads of one sha1 carry the same bytes, so it doesn't matter whose rename lands last
+                tmp.rename(original)
+                thumb.write_bytes(jpeg)
+                with db.closing(conn()) as c, db.transaction(c):
+                    # The photo may have left the list while it uploaded
+                    n = c.execute("UPDATE aimor_photos SET mime = ?, bytes = ?, original_path = ?, thumb_path = ?, uploaded_at = ?"
+                                  " WHERE sha1 = ?", (mime, size, str(original), str(thumb), auth.iso(auth.now()), sha1)).rowcount
+                    if n != 1:
+                        raise HTTPException(404, "not_listed")
+                stored = True
+            finally:
+                tmp.unlink(missing_ok=True)
+                if not stored:
+                    for path in (original, thumb):
+                        if path is not None:
+                            path.unlink(missing_ok=True)
+        return {"sha1": sha1}
 
     # ---- Feedback agent -------------------------------------------------------------
 
