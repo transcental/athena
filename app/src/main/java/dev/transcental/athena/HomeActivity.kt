@@ -813,9 +813,9 @@ class HomeActivity : Activity() {
         val reading = roomLight.lux?.let { String.format(Locale.UK, "%.1f lux", it) } ?: "no reading yet"
         val state = when {
             !config.autoNight -> "auto night off in config.json"
-            !roomLight.trusted(now) -> "not trusted until it reads a lit room"
+            !roomLight.trusted(now) -> "not trusted (no lit-room reading in the last 36 h)"
             roomLight.isDark(now) -> "room dark"
-            else -> "room lit"
+            else -> "not dark (or no reading for 3 h)"
         }
         return "${sensor.name}, $reading, $state"
     }
