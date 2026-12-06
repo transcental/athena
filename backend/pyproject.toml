@@ -12,6 +12,10 @@ dependencies = [
     "python-multipart==0.0.34",
     "httpx==0.29.0",
     "webauthn==3.0.1",
+    "retro-sdk==0.4.5",
+    "google-cloud-firestore==2.34.2",
+    "google-auth==2.63.3",
+    "requests==2.34.2",
 ]
 
 [dependency-groups]

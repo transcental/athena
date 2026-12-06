@@ -96,6 +96,19 @@ Frame settings object (every field optional; missing = keep the frame's own conf
 Entity ids must be of the field's domain: `roomTemperature` and `roomHumidity` are `sensor.*`, `weather` is
 `weather.*`, each calendar is `calendar.*` (lower-case letters, digits and `_` after the dot).
 
+## Friends' Retro posts (optional)
+
+Off unless `ATHENA_RETRO_REFRESH_TOKEN` is set. Retro has no public API, so the hub uses the unofficial `retro-sdk`
+(pinned) with one person's Retro sign-in: they run `uv run python scripts/retro_login.py` on their own computer and
+put the printed refresh token in that secret themselves. The token is never stored, logged or returned by the hub,
+and only read calls are made with it.
+
+Every 30 minutes the hub queues new photos (no videos) from that person's friends who gave them their key; the first
+run only takes the last three days. Queued photos go to the frame inbox one at a time, at most one every 5 minutes
+and not during the frame's night hours (`nightStart`/`nightEnd` from the frame settings, in `ATHENA_FRAME_TZ`).
+Each is an inbox photo with `source: "retro"` and `from.name` "<name> on Retro". They are not added to the Immich
+album, and only the display copy is kept. Admins get a Signal alert (at most every 12 h) if Retro stops working.
+
 ## Over-the-air updates (companion app)
 
 JavaScript and asset updates for the companion app over the Expo Updates protocol v1. CI builds and signs each

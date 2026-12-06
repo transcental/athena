@@ -17,6 +17,8 @@ class Settings:
     signal_token: str = field(default="", repr=False)
     signal_from: str = ""
     signal_to: str = ""
+    # One person's Retro sign-in (scripts/retro_login.py), for friends' Retro posts on the frame; off when empty
+    retro_refresh_token: str = field(default="", repr=False)
     # Clients created at startup from token hashes, so no shell in the container is needed:
     # JSON list of {"kind": "frame"|"receiver"|"agent"|"publisher", "name": ..., "sha256": <sha256 of the token>}
     bootstrap_clients: str = ""
@@ -52,6 +54,10 @@ class Settings:
         return not (parts.scheme == "http" and parts.hostname == "localhost")
 
     @property
+    def retro_enabled(self) -> bool:
+        return bool(self.retro_refresh_token)
+
+    @property
     def immich_enabled(self) -> bool:
         return bool(self.immich_url and self.immich_album_id and self.immich_upload_key)
 
@@ -69,6 +75,7 @@ def from_env() -> Settings:
         signal_token=env("ATHENA_SIGNAL_TOKEN", ""),
         signal_from=env("ATHENA_SIGNAL_FROM", ""),
         signal_to=env("ATHENA_SIGNAL_TO", ""),
+        retro_refresh_token=env("ATHENA_RETRO_REFRESH_TOKEN", "").strip(),
         bootstrap_clients=env("ATHENA_BOOTSTRAP_CLIENTS", ""),
         admin_persons=parse_ids(env("ATHENA_ADMIN_PERSONS", "")),
     )

@@ -24,7 +24,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, db, images, immich, web
+from . import auth, db, images, immich, retro, web
 from .config import Settings, from_env
 from .notify import alert
 
@@ -277,13 +277,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c, db.transaction(c):
             auth.bootstrap(c, settings.bootstrap_clients)
         task = asyncio.create_task(immich.worker(settings, db_path, stop))
+        retro_task = asyncio.create_task(retro.worker(settings, db_path, stop, ingest_external, current_frame_settings))
         yield
         stop.set()
         async with inbox_cond:
             inbox_cond.notify_all()
         await task
+        await retro_task
 
     app = FastAPI(title="athena-hub", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    # For tests: photos from outside the household go in through these
+    app.state.ingest_external = lambda data, name, source="retro": ingest_external(data, name, source)
     app.add_middleware(BodyCap)
 
     @app.exception_handler(RequestValidationError)
@@ -751,6 +755,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             tmp.unlink(missing_ok=True)
 
+    async def ingest_external(data: bytes, from_name: str, source: str = "retro") -> None:
+        """A photo from outside the household (a friend's Retro post) for the frame: display copy only, no Immich."""
+        mime = images.sniff(data[:16])
+        if mime is None:
+            raise ValueError("unsupported_type")
+        tmp = dirs["tmp"] / secrets.token_hex(8)
+        display = None
+        try:
+            tmp.write_bytes(data)
+            async with decode_slots:
+                jpeg, taken = await run_in_threadpool(images.display_copy, tmp)
+            async with inbox_cond:
+                with db.closing(conn()) as c, db.transaction(c):
+                    seq = next_seq(c)
+                    display = dirs["display"] / f"{seq}.jpg"
+                    display.write_bytes(jpeg)
+                    c.execute("INSERT INTO photos (id, seq, sha1, client_id, person_id, source, mime, bytes, received_at, taken_at,"
+                              " display_path, immich_status, from_name) VALUES (?,?,?,?,NULL,?,?,?,?,?,?,'skipped',?)",
+                              ("p_" + secrets.token_hex(8), seq, hashlib.sha1(data).hexdigest(), source, source, mime, len(data),
+                               auth.iso(auth.now()), taken, str(display), from_name))
+                inbox_cond.notify_all()
+        except BaseException:
+            if display is not None:
+                display.unlink(missing_ok=True)
+            raise
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def current_frame_settings() -> dict:
+        with db.closing(conn()) as c:
+            return frame_settings(c)
+
     @app.get("/v1/photos/{photo_id}")
     def photo_status(photo_id: str, client=Depends(require("photos:upload"))):
         with db.closing(conn()) as c:
@@ -976,7 +1012,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse(frame_settings(c), headers={"Cache-Control": "no-store"})
 
     def inbox_items(c, after: int, frame_id: str):
-        rows = c.execute("SELECT p.seq, p.sha1, p.source, p.received_at, pe.name, pe.colour FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
+        rows = c.execute("SELECT p.seq, p.sha1, p.source, p.received_at, COALESCE(pe.name, p.from_name) AS name, pe.colour"
+                         " FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
                          " WHERE p.seq > ? AND p.hidden_at IS NULL AND p.display_path IS NOT NULL ORDER BY p.seq LIMIT 50", (after,)).fetchall()
         items = [{"seq": r["seq"], "type": "photo", "sha1": r["sha1"], "url": f"/v1/frame/photos/{r['seq']}.jpg", "source": r["source"],
                   "from": {"name": r["name"], "colour": r["colour"]} if r["name"] else None,

@@ -93,6 +93,16 @@ MIGRATIONS = [
     );
     CREATE INDEX updates_latest ON updates (platform, runtime_version, created_at);
     """,
+    # Friends' Retro posts (athena_hub/retro.py): what has been seen, and what is waiting for the frame.
+    # Photos from outside the household carry the sender's name themselves.
+    """
+    CREATE TABLE retro_posts (
+        key TEXT PRIMARY KEY, friend_name TEXT NOT NULL, storage_path TEXT NOT NULL, posted_at REAL NOT NULL,
+        state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, seen_at TEXT NOT NULL
+    );
+    CREATE INDEX retro_posts_queue ON retro_posts (state, posted_at);
+    ALTER TABLE photos ADD COLUMN from_name TEXT;
+    """,
 ]
 
 
