@@ -30,6 +30,7 @@ import java.time.Instant
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -304,7 +305,7 @@ class HomeActivity : Activity() {
      * dashboard and captions, so a tap or a new member at night shows them (dimly) rather than through it.
      */
     private fun raiseLayers() {
-        listOf(R.id.empty, R.id.place, R.id.overlay, R.id.stats, R.id.night, R.id.shared, R.id.dashboard, R.id.pairing, R.id.status, R.id.diagnostics)
+        listOf(R.id.empty, R.id.place, R.id.calendarCard, R.id.overlay, R.id.stats, R.id.night, R.id.shared, R.id.dashboard, R.id.pairing, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
     }
 
@@ -313,14 +314,77 @@ class HomeActivity : Activity() {
         findViewById<TextView>(R.id.place).apply {
             text = place
             animate().cancel()
-            if (place.isEmpty() || night) {
-                visibility = View.GONE
-            } else {
-                visibility = View.VISIBLE
-                alpha = 0f
-                animate().alpha(0.85f).setDuration(1500).start()
-            }
+            alpha = 0f
         }
+        updateOverlays()
+        findViewById<TextView>(R.id.place).animate().alpha(0.85f).setDuration(1500).start()
+    }
+
+    /**
+     * Which small panels show over the photo: the day clock, the place caption and the calendar card by day, the
+     * night clock at night. Under the see-through dashboard none of them do, so they don't show through it.
+     */
+    private fun updateOverlays() {
+        val day = !night && !dashboardVisible
+        findViewById<View>(R.id.overlay).visibility = if (day) View.VISIBLE else View.GONE
+        findViewById<TextView>(R.id.place).visibility = if (day && !findViewById<TextView>(R.id.place).text.isNullOrEmpty()) View.VISIBLE else View.GONE
+        val card = day && calendarCardDue()
+        findViewById<View>(R.id.calendarCard).visibility = if (card) View.VISIBLE else View.GONE
+        if (card) renderCalendarCard(LocalDateTime.now())
+        // INVISIBLE, not GONE, so the drift keeps its size
+        findViewById<View>(R.id.nightBlock).visibility = if (dashboardVisible) View.INVISIBLE else View.VISIBLE
+    }
+
+    private fun calendarConfigured() = (config.hasHa && config.calendars.isNotEmpty()) || config.hasHub
+
+    private fun calendarCardDue() = calendarConfigured() && CalendarTimes.shows(config.calendarTimes, LocalTime.now())
+
+    /** The events the dashboard and the calendar card show: Home Assistant's calendars and the household's phones. */
+    private fun agendaEvents(): List<CalendarEvent> {
+        val haOn = config.hasHa && config.calendars.isNotEmpty()
+        return Agenda.merge(if (haOn) ha.events else emptyList(), if (config.hasHub) hub.events else emptyList())
+    }
+
+    /** The rest of today, and in the evening the start of tomorrow, in the clock panel's style. */
+    private fun renderCalendarCard(now: LocalDateTime) {
+        val card = findViewById<LinearLayout>(R.id.calendarCard)
+        card.removeAllViews()
+        val today = now.toLocalDate()
+        val events = agendaEvents()
+        val todays = events.filter { it.end.isAfter(now) && it.start.toLocalDate() <= today }.take(4)
+        val tomorrows = if (now.hour >= 12) events.filter { it.start.toLocalDate() == today.plusDays(1) }.take(4 - todays.size.coerceAtMost(2)) else emptyList()
+        card.addView(cardLabel("Today", 22f, 0.75f))
+        if (todays.isEmpty()) card.addView(cardLabel("Nothing else today", 26f, 0.85f, top = 10))
+        todays.forEach { card.addView(cardRow(it)) }
+        if (tomorrows.isNotEmpty()) {
+            card.addView(cardLabel("Tomorrow", 22f, 0.75f, top = 18))
+            tomorrows.forEach { card.addView(cardRow(it)) }
+        }
+    }
+
+    private fun cardRow(e: CalendarEvent): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, 10, 0, 0)
+        addView(cardLabel(if (e.allDay) "All day" else e.start.format(timeFmt), 26f, 0.75f).apply {
+            layoutParams = LinearLayout.LayoutParams(110, LinearLayout.LayoutParams.WRAP_CONTENT)
+        })
+        addView(cardLabel(e.title ?: "Busy", 26f, 1f).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = 420
+        })
+    }
+
+    /** White text with the same soft shadow as the clock panel. */
+    private fun cardLabel(value: String, size: Float, opacity: Float, top: Int = 0) = TextView(this).apply {
+        text = value
+        textSize = size
+        includeFontPadding = false
+        setTextColor(Color.WHITE)
+        alpha = opacity
+        setShadowLayer(6f, 0f, 2f, Color.parseColor("#B3000000"))
+        fontFeatureSettings = "tnum"
+        setPadding(0, top, 0, 0)
     }
 
     /** Restarts the slide timer on the current interval (night or day), without changing the photo now. */
@@ -348,6 +412,7 @@ class HomeActivity : Activity() {
         override fun run() {
             refreshText()
             updateNight()
+            updateOverlays()
             // After the new text is laid out, so the drift fits its new size
             if (night) findViewById<View>(R.id.night).post { driftNightClock() }
             val ms = System.currentTimeMillis()
@@ -372,13 +437,12 @@ class HomeActivity : Activity() {
     private fun showNight(on: Boolean) {
         night = on
         findViewById<View>(R.id.night).visibility = if (on) View.VISIBLE else View.GONE
-        // The night clock replaces the day clock panel and the stats
-        findViewById<View>(R.id.overlay).visibility = if (on) View.GONE else View.VISIBLE
+        // The night clock replaces the day clock panel, the place caption, the calendar card and the stats
         findViewById<TextView>(R.id.place).apply {
             animate().cancel()
             alpha = 0.85f
-            visibility = if (on || text.isNullOrEmpty()) View.GONE else View.VISIBLE
         }
+        updateOverlays()
         if (on) hideStats()
         window.attributes = window.attributes.apply { screenBrightness = if (on) 0.02f else -1f }
     }
@@ -651,6 +715,7 @@ class HomeActivity : Activity() {
 
     private fun showDashboard() {
         dashboardVisible = true
+        updateOverlays()
         findViewById<View>(R.id.dashboard).apply { alpha = 0f; visibility = View.VISIBLE; animate().alpha(1f).setDuration(300).setListener(null).start() }
         refreshText()
         refreshSoon()
@@ -666,7 +731,10 @@ class HomeActivity : Activity() {
         val dash = findViewById<View>(R.id.dashboard)
         dash.animate().alpha(0f).setDuration(600).setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
-                if (!dashboardVisible) dash.visibility = View.GONE
+                if (!dashboardVisible) {
+                    dash.visibility = View.GONE
+                    updateOverlays()
+                }
             }
         }).start()
     }
@@ -696,13 +764,12 @@ class HomeActivity : Activity() {
         val box = findViewById<LinearLayout>(R.id.agenda)
         box.removeAllViews()
         val today = LocalDate.now()
-        val haOn = config.hasHa && config.calendars.isNotEmpty()
-        val events = Agenda.merge(if (haOn) ha.events else emptyList(), if (config.hasHub) hub.events else emptyList())
+        val events = agendaEvents()
         val todays = events.filter { it.end.isAfter(now) && (it.start.toLocalDate() <= today) }
         val tomorrows = events.filter { it.start.toLocalDate() == today.plusDays(1) }
 
         box.addView(label("Today", 22f, muted = true))
-        if (!haOn && !config.hasHub) {
+        if (!calendarConfigured()) {
             box.addView(label("No calendar set up", 28f, muted = true, top = 16))
             return
         }

@@ -32,6 +32,8 @@ data class Config(
     val nightEnd: LocalTime,
     val dashboardSeconds: Int,
     val mixAimor: Boolean,
+    /** When the small calendar card shows on the photo screen; see [CalendarTimes]. */
+    val calendarTimes: String,
     /** Also show the night clock whenever the room is dark (needs a working light sensor). */
     val autoNight: Boolean,
 ) {
@@ -75,6 +77,8 @@ data class Config(
                 nightEnd = LocalTime.parse(display.optString("nightEnd", "07:00")),
                 dashboardSeconds = display.optInt("dashboardSeconds", 60).coerceIn(10, 600),
                 mixAimor = display.optBoolean("mixAimor", false),
+                calendarTimes = display.optString("calendarTimes", CalendarTimes.DEFAULT)
+                    .takeIf { CalendarTimes.parse(it) != null } ?: CalendarTimes.DEFAULT,
                 autoNight = display.optBoolean("autoNight", true),
             )
         }

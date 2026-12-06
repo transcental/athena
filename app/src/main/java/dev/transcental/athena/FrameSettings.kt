@@ -13,7 +13,7 @@ import java.time.ZoneId
 object FrameSettings {
     /** API names, in the order diagnostics lists them. */
     val FIELDS = listOf(
-        "slideSeconds", "nightSlideSeconds", "dashboardSeconds", "nightStart", "nightEnd", "zone", "zoneLabel", "mixAimor",
+        "slideSeconds", "nightSlideSeconds", "dashboardSeconds", "nightStart", "nightEnd", "zone", "zoneLabel", "mixAimor", "calendarTimes",
         "roomTemperature", "roomHumidity", "weather", "calendars",
     )
 
@@ -43,6 +43,7 @@ object FrameSettings {
         "zone" -> c.zoneId
         "zoneLabel" -> c.zoneLabel
         "mixAimor" -> "${c.mixAimor}"
+        "calendarTimes" -> c.calendarTimes.ifEmpty { "off" }
         "roomTemperature" -> c.roomTemperature.ifEmpty { "none" }
         "roomHumidity" -> c.roomHumidity.ifEmpty { "none" }
         "weather" -> c.weather.ifEmpty { "none" }
@@ -57,6 +58,7 @@ object FrameSettings {
         "zone" -> (raw as? String)?.takeIf { runCatching { ZoneId.of(it) }.isSuccess }
         "zoneLabel" -> (raw as? String)?.trim()?.takeIf { it.isNotEmpty() && it.length <= 16 && it.none(Char::isISOControl) }
         "mixAimor" -> raw as? Boolean
+        "calendarTimes" -> (raw as? String)?.takeIf { CalendarTimes.parse(it) != null }
         // An empty entity reads as "not set" (a cleared form field), not as "hide this reading"
         "roomTemperature", "roomHumidity", "weather" -> (raw as? String)?.takeIf { entity.matches(it) }
         "calendars" -> calendars(raw)
@@ -93,6 +95,7 @@ fun Config.withOverrides(values: Map<String, Any>): Config = copy(
     zoneId = values["zone"] as? String ?: zoneId,
     zoneLabel = values["zoneLabel"] as? String ?: zoneLabel,
     mixAimor = values["mixAimor"] as? Boolean ?: mixAimor,
+    calendarTimes = values["calendarTimes"] as? String ?: calendarTimes,
     roomTemperature = values["roomTemperature"] as? String ?: roomTemperature,
     roomHumidity = values["roomHumidity"] as? String ?: roomHumidity,
     weather = values["weather"] as? String ?: weather,

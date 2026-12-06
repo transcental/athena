@@ -21,7 +21,7 @@ class FrameSettingsTest {
     @Test fun everyFieldOverlays() {
         val c = base.withOverrides(JSONObject("""
             {"slideSeconds": 30, "nightSlideSeconds": 600, "dashboardSeconds": 90, "nightStart": "22:30", "nightEnd": "06:45",
-             "zone": "America/New_York", "zoneLabel": "NYC", "mixAimor": true,
+             "zone": "America/New_York", "zoneLabel": "NYC", "mixAimor": true, "calendarTimes": "08:00-09:00",
              "roomTemperature": "sensor.x", "roomHumidity": "sensor.y", "weather": "weather.z",
              "calendars": ["calendar.a", "calendar.b_2"]}
         """))
@@ -33,6 +33,7 @@ class FrameSettingsTest {
         assertEquals("America/New_York", c.zoneId)
         assertEquals("NYC", c.zoneLabel)
         assertEquals(true, c.mixAimor)
+        assertEquals("08:00-09:00", c.calendarTimes)
         assertEquals("sensor.x", c.roomTemperature)
         assertEquals("sensor.y", c.roomHumidity)
         assertEquals("weather.z", c.weather)
@@ -45,7 +46,7 @@ class FrameSettingsTest {
     @Test fun invalidValuesAreIgnoredAndReported() {
         val json = JSONObject("""
             {"slideSeconds": 5, "nightSlideSeconds": 30, "dashboardSeconds": 30.5, "nightStart": "25:00", "nightEnd": 7,
-             "zone": "Mars/Olympus", "zoneLabel": "", "mixAimor": "yes",
+             "zone": "Mars/Olympus", "zoneLabel": "", "mixAimor": "yes", "calendarTimes": "9-10",
              "roomTemperature": "../config/core", "roomHumidity": "", "weather": "Weather.Home",
              "calendars": ["calendar.a", "sensor.b"]}
         """)

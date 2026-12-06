@@ -31,6 +31,23 @@
         android:textSize="28sp"
         android:visibility="gone" />
 
+    <!-- Today's calendar, at set times of day (display.calendarTimes), in the clock panel's style -->
+    <LinearLayout
+        android:id="@+id/calendarCard"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_marginBottom="84dp"
+        android:layout_marginEnd="32dp"
+        android:background="@drawable/overlay_panel"
+        android:minWidth="320dp"
+        android:orientation="vertical"
+        android:paddingBottom="20dp"
+        android:paddingEnd="28dp"
+        android:paddingStart="28dp"
+        android:paddingTop="18dp"
+        android:visibility="gone" />
+
     <!-- Where the photo on screen was taken, when Immich knows -->
     <TextView
         android:id="@+id/place"
