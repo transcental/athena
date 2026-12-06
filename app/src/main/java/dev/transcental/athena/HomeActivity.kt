@@ -72,6 +72,8 @@ class HomeActivity : Activity() {
 
     @Volatile private var dashboardVisible = false
     private var night = false
+    /** elapsedRealtime until which a just-shared photo keeps the frame out of night mode. */
+    private var wokenUntil = 0L
 
     // The ambient light sensor, if the frame has one: night mode also comes on in a dark room
     private var sensors: SensorManager? = null
@@ -105,6 +107,7 @@ class HomeActivity : Activity() {
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
+        raiseLayers()
         setupGestures()
         // The diagnostics page scrolls, and a ScrollView keeps taps from reaching the screen's gesture handler
         findViewById<View>(R.id.diagnosticsText).setOnClickListener { findViewById<View>(R.id.diagnostics).visibility = View.GONE }
@@ -171,8 +174,13 @@ class HomeActivity : Activity() {
         var changed = false
         if (baseConfig.hasHub && due(lastSettings, 300, now)) {
             if (hub.syncSettings(baseConfig)) {
+                val before = config
                 applySettings()
-                main.post { updateNight() }
+                val intervalsChanged = before.slideSeconds != config.slideSeconds || before.nightSlideSeconds != config.nightSlideSeconds
+                main.post {
+                    updateNight()
+                    if (intervalsChanged) rescheduleSlides()
+                }
                 changed = true
             }
             lastSettings = now
@@ -274,9 +282,7 @@ class HomeActivity : Activity() {
         slidesShown++
         // Every 5th photo also shows the stats panel at the top
         if (slidesShown % 5 == 0 && !night) showStats() else hideStats()
-        // Keep the overlay and other layers above the photos
-        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.shared, R.id.dashboard, R.id.night, R.id.pairing, R.id.status, R.id.diagnostics)
-            .forEach { findViewById<View>(it).bringToFront() }
+        raiseLayers()
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
                 incoming.alpha = 1f
@@ -287,6 +293,21 @@ class HomeActivity : Activity() {
             }
         }).start()
         updateEmptyState()
+    }
+
+    /**
+     * Keeps the overlay and other layers above the photos. The night clock's scrim sits under the
+     * dashboard and captions, so a tap or a new member at night shows them (dimly) rather than through it.
+     */
+    private fun raiseLayers() {
+        listOf(R.id.empty, R.id.overlay, R.id.stats, R.id.night, R.id.shared, R.id.dashboard, R.id.pairing, R.id.status, R.id.diagnostics)
+            .forEach { findViewById<View>(it).bringToFront() }
+    }
+
+    /** Restarts the slide timer on the current interval (night or day), without changing the photo now. */
+    private fun rescheduleSlides() {
+        main.removeCallbacks(slideTick)
+        main.postDelayed(slideTick, (if (night) config.nightSlideSeconds else config.slideSeconds) * 1000L)
     }
 
     private fun updateEmptyState() {
@@ -316,13 +337,16 @@ class HomeActivity : Activity() {
     }
 
     private fun updateNight() {
+        // A photo that was just shared gets its full slide first
+        if (SystemClock.elapsedRealtime() < wokenUntil) return
         val dark = config.autoNight && roomLight.isDark(SystemClock.elapsedRealtime())
         val isNight = config.isNight(LocalDateTime.now().toLocalTime()) || dark
         if (isNight == night) return
         showNight(isNight)
         // Its size is only known after the next layout
         if (night) findViewById<View>(R.id.night).post { driftNightClock() }
-        if (!night) main.post(slideTick)
+        // Night starts on its own slower rhythm; day starts with a fresh photo
+        if (night) rescheduleSlides() else main.post(slideTick)
     }
 
     /** The night clock over dimmed photos at a low backlight, or the normal slideshow. */
@@ -432,10 +456,11 @@ class HomeActivity : Activity() {
                 if (findViewById<View>(R.id.pairing).visibility == View.VISIBLE) return@post  // someone is pairing; don't cover the code
                 if (dashboardVisible) hideDashboard()
                 findViewById<View>(R.id.diagnostics).visibility = View.GONE
-                if (night) {
-                    // Wake from the night clock for one slide, then go back to it
+                if (night || SystemClock.elapsedRealtime() < wokenUntil) {
+                    // Wake from the night clock for one slide (a second share extends it), then go back to it
                     showNight(false)
-                    main.postDelayed({ updateNight() }, config.slideSeconds * 1000L - 500)
+                    wokenUntil = SystemClock.elapsedRealtime() + config.slideSeconds * 1000L - 500
+                    main.postDelayed({ updateNight() }, config.slideSeconds * 1000L - 400)
                 }
                 showSlide(bmp)
                 hideStats()
