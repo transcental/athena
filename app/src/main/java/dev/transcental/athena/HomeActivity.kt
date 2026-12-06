@@ -285,7 +285,7 @@ class HomeActivity : Activity() {
         incoming.bringToFront()
         slidesShown++
         // Every 5th photo also shows the stats panel at the top
-        if (slidesShown % 5 == 0 && !night) showStats() else hideStats()
+        if (slidesShown % 5 == 0 && !night && !dashboardVisible) showStats() else hideStats()
         showPlace(place)
         raiseLayers()
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
@@ -305,7 +305,7 @@ class HomeActivity : Activity() {
      * dashboard and captions, so a tap or a new member at night shows them (dimly) rather than through it.
      */
     private fun raiseLayers() {
-        listOf(R.id.empty, R.id.place, R.id.calendarCard, R.id.overlay, R.id.stats, R.id.night, R.id.shared, R.id.dashboard, R.id.pairing, R.id.status, R.id.diagnostics)
+        listOf(R.id.empty, R.id.place, R.id.calendarCard, R.id.overlay, R.id.stats, R.id.night, R.id.dashboard, R.id.shared, R.id.pairing, R.id.status, R.id.diagnostics)
             .forEach { findViewById<View>(it).bringToFront() }
     }
 
@@ -346,11 +346,17 @@ class HomeActivity : Activity() {
     }
 
     /** The rest of today, and in the evening the start of tomorrow, in the clock panel's style. */
+    private var calendarCardKey: Any? = null
+
     private fun renderCalendarCard(now: LocalDateTime) {
         val card = findViewById<LinearLayout>(R.id.calendarCard)
+        val events = agendaEvents()
+        // Rebuilt only when what it shows can have changed, not on every slide
+        val key = listOf(now.truncatedTo(java.time.temporal.ChronoUnit.MINUTES), events)
+        if (key == calendarCardKey && card.childCount > 0) return
+        calendarCardKey = key
         card.removeAllViews()
         val today = now.toLocalDate()
-        val events = agendaEvents()
         val todays = events.filter { it.end.isAfter(now) && it.start.toLocalDate() <= today }.take(4)
         val tomorrows = if (now.hour >= 12) events.filter { it.start.toLocalDate() == today.plusDays(1) }.take(4 - todays.size.coerceAtMost(2)) else emptyList()
         card.addView(cardLabel("Today", 22f, 0.75f))
@@ -396,7 +402,7 @@ class HomeActivity : Activity() {
     private fun updateEmptyState() {
         val empty = findViewById<TextView>(R.id.empty)
         val noPhotos = slideBitmaps.all { it == null }
-        empty.visibility = if (noPhotos) View.VISIBLE else View.GONE
+        empty.visibility = if (noPhotos && !dashboardVisible) View.VISIBLE else View.GONE
         empty.text = when {
             !config.hasImmich -> "No photo album set up yet"
             !clockValid() -> "Waiting for the clock to be set…"
@@ -715,7 +721,9 @@ class HomeActivity : Activity() {
 
     private fun showDashboard() {
         dashboardVisible = true
+        hideStats()
         updateOverlays()
+        updateEmptyState()
         findViewById<View>(R.id.dashboard).apply { alpha = 0f; visibility = View.VISIBLE; animate().alpha(1f).setDuration(300).setListener(null).start() }
         refreshText()
         refreshSoon()
@@ -734,6 +742,7 @@ class HomeActivity : Activity() {
                 if (!dashboardVisible) {
                     dash.visibility = View.GONE
                     updateOverlays()
+                    updateEmptyState()
                 }
             }
         }).start()
