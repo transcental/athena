@@ -1152,3 +1152,22 @@ def test_a_device_revoked_while_its_key_is_checked_leaves_no_key(hub, web_settin
     hub.app.state.immich_transport = httpx.MockTransport(revoked_meanwhile)
     assert hub.put("/v1/me/immich-key", json={"key": PERSONAL_KEY}, headers=X).status_code == 401
     assert rows(web_settings, "SELECT immich_key_enc FROM people WHERE id = 1") == [{"immich_key_enc": None}]
+
+
+def test_migration_adds_the_frame_scope_and_keeps_the_rest(tmp_path, monkeypatch):
+    path, migrations = tmp_path / "hub.db", db.MIGRATIONS
+    before = next(i for i, sql in enumerate(migrations) if "CREATE TABLE aimor_photos" in sql)
+    monkeypatch.setattr(db, "MIGRATIONS", migrations[:before])
+    db.migrate(path)
+    scopes = {"frame": ["inbox:read", "settings:read"], "frame-extra": ["inbox:read", "release:read"],
+              "frame-has-it": ["aimor:write", "inbox:read"], "phone": ["me"]}
+    with db.closing(db.connect(path)) as c:
+        for name, value in scopes.items():
+            c.execute("INSERT INTO clients (id, kind, name, scopes, token_sha256, created_at) VALUES (?,?,?,?,?,'2026-12-07')",
+                      (name, name.split("-")[0], name, json.dumps(value), name))
+    monkeypatch.setattr(db, "MIGRATIONS", migrations)
+    db.migrate(path)
+    with db.closing(db.connect(path)) as c:
+        after = {r["id"]: json.loads(r["scopes"]) for r in c.execute("SELECT id, scopes FROM clients")}
+    assert after == {"frame": ["inbox:read", "settings:read", "aimor:write"], "frame-extra": ["inbox:read", "release:read", "aimor:write"],
+                     "frame-has-it": ["aimor:write", "inbox:read"], "phone": ["me"]}
