@@ -179,12 +179,12 @@
         layout="@layout/dashboard"
         android:visibility="gone" />
 
-    <!-- Night clock: dim and warm, drifting slowly around the screen, over the photos behind a dark scrim -->
+    <!-- Night clock: dim and warm, in the middle (nudged each minute), on a panel over the dimmed photos -->
     <FrameLayout
         android:id="@+id/night"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#C8000000"
+        android:background="#80000000"
         android:visibility="gone">
 
         <LinearLayout
@@ -192,15 +192,20 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center"
+            android:background="@drawable/overlay_panel"
             android:gravity="center_horizontal"
-            android:orientation="vertical">
+            android:orientation="vertical"
+            android:paddingBottom="32dp"
+            android:paddingEnd="48dp"
+            android:paddingStart="48dp"
+            android:paddingTop="32dp">
 
             <TextView
                 android:id="@+id/nightDate"
                 style="@style/Dash"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="#FF6B5E52"
+                android:textColor="#FFBFAD9A"
                 android:textSize="40sp" />
 
             <TextView
@@ -208,7 +213,7 @@
                 style="@style/Dash"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="#FF8A7A6A"
+                android:textColor="#FFD8C4AE"
                 android:textSize="160sp" />
 
             <LinearLayout
@@ -223,7 +228,7 @@
                     style="@style/Dash"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:textColor="#FF6B5E52"
+                    android:textColor="#FFBFAD9A"
                     android:textSize="48sp" />
 
                 <ImageView
@@ -240,18 +245,31 @@
                     style="@style/Dash"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:textColor="#FF6B5E52"
+                    android:textColor="#FFBFAD9A"
                     android:textSize="48sp" />
             </LinearLayout>
 
-            <TextView
-                android:id="@+id/nightMoon"
-                style="@style/Dash"
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="20dp"
-                android:textColor="#FF4F453C"
-                android:textSize="32sp" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <dev.transcental.athena.MoonView
+                    android:id="@+id/nightMoonIcon"
+                    android:layout_width="56dp"
+                    android:layout_height="56dp" />
+
+                <TextView
+                    android:id="@+id/nightMoon"
+                    style="@style/Dash"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="16dp"
+                    android:textColor="#FFBFAD9A"
+                    android:textSize="32sp" />
+            </LinearLayout>
         </LinearLayout>
     </FrameLayout>
 

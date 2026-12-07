@@ -98,14 +98,24 @@ class MoonTest {
         assertEquals("New moon", Moon.phase(Instant.parse("2024-04-08T18:21:00Z")))
         assertEquals("Full moon", Moon.phase(Instant.parse("2024-04-23T23:49:00Z")))
         // First quarter 2024-04-15 19:13 UTC, last quarter 2024-05-01 11:27 UTC
-        assertEquals("First quarter", Moon.phase(Instant.parse("2024-04-15T19:13:00Z")))
-        assertEquals("Last quarter", Moon.phase(Instant.parse("2024-05-01T11:27:00Z")))
-        assertEquals("Waxing crescent", Moon.phase(Instant.parse("2024-04-11T12:00:00Z")))
-        assertEquals("Waning gibbous", Moon.phase(Instant.parse("2024-04-27T12:00:00Z")))
+        assertEquals("First quarter moon", Moon.phase(Instant.parse("2024-04-15T19:13:00Z")))
+        assertEquals("Last quarter moon", Moon.phase(Instant.parse("2024-05-01T11:27:00Z")))
+        assertEquals("Waxing crescent moon", Moon.phase(Instant.parse("2024-04-11T12:00:00Z")))
+        assertEquals("Waning gibbous moon", Moon.phase(Instant.parse("2024-04-27T12:00:00Z")))
     }
 
     @Test fun ageWrapsBeforeTheReference() {
         val age = Moon.age(Instant.parse("1990-01-01T00:00:00Z"))
         assertTrue(age >= 0.0 && age < 29.6)
+    }
+
+    @Test fun theTerminatorAndFractionMatchThePhase() {
+        val full = Moon.fraction(Instant.parse("2024-04-23T23:49:00Z"))
+        val new = Moon.fraction(Instant.parse("2024-04-08T18:21:00Z"))
+        assertEquals(-1.0, Moon.terminator(full), 0.05)
+        assertEquals(1.0, Moon.terminator(new), 0.05)
+        // Before half the month MoonView lights the right side, after it the left
+        assertTrue(Moon.fraction(Instant.parse("2024-04-11T12:00:00Z")) < 0.25)
+        assertTrue(Moon.fraction(Instant.parse("2024-04-27T12:00:00Z")) in 0.5..0.75)
     }
 }

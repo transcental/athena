@@ -447,7 +447,7 @@ class HomeActivity : Activity() {
     private fun updateEmptyState() {
         val empty = findViewById<TextView>(R.id.empty)
         val noPhotos = slideBitmaps.all { it == null }
-        empty.visibility = if (noPhotos && !dashboardVisible) View.VISIBLE else View.GONE
+        empty.visibility = if (noPhotos && !dashboardVisible && !night) View.VISIBLE else View.GONE
         empty.text = when {
             !config.hasImmich -> "No photo album set up yet"
             !clockValid() -> "Waiting for the clock to be set…"
@@ -494,6 +494,7 @@ class HomeActivity : Activity() {
             alpha = 1f
         }
         updateOverlays()
+        updateEmptyState()
         if (on) hideStats()
         window.attributes = window.attributes.apply { screenBrightness = if (on) 0.02f else -1f }
     }
@@ -521,13 +522,13 @@ class HomeActivity : Activity() {
 
     private val darkCheck = Runnable { updateNight() }
 
-    /** Glides the night clock to a new spot near the middle, so the dark screen isn't static. */
+    /** Nudges the night clock by up to [DRIFT_PX] around the middle: it looks centred, but the dark screen isn't static. */
     private fun driftNightClock() {
         val area = findViewById<View>(R.id.night)
         val block = findViewById<View>(R.id.nightBlock)
         if (area.width == 0 || block.width == 0) return
-        val maxX = ((area.width - block.width) / 2f * 0.8f).coerceAtLeast(0f)
-        val maxY = ((area.height - block.height) / 2f * 0.8f).coerceAtLeast(0f)
+        val maxX = ((area.width - block.width) / 2f).coerceIn(0f, DRIFT_PX)
+        val maxY = ((area.height - block.height) / 2f).coerceIn(0f, DRIFT_PX)
         block.animate().cancel()
         block.animate()
             .translationX((drift.nextFloat() * 2 - 1) * maxX)
@@ -561,12 +562,14 @@ class HomeActivity : Activity() {
         findViewById<ImageView>(R.id.nightWeatherIcon).apply {
             if (tag != icon) {
                 if (icon != 0) setImageResource(icon) else setImageDrawable(null)
-                setColorFilter(0xFF6B5E52.toInt(), PorterDuff.Mode.SRC_IN)
+                setColorFilter(0xFFBFAD9A.toInt(), PorterDuff.Mode.SRC_IN)
                 tag = icon
             }
             visibility = if (icon == 0 || outside.isEmpty()) View.GONE else View.VISIBLE
         }
-        text(R.id.nightMoon, Moon.phase(Instant.now()))
+        val moonAt = Instant.now()
+        text(R.id.nightMoon, Moon.phase(moonAt))
+        findViewById<MoonView>(R.id.nightMoonIcon).fraction = Moon.fraction(moonAt)
 
         updateStatus()
         updateEmptyState()
@@ -1135,5 +1138,7 @@ class HomeActivity : Activity() {
 
     companion object {
         private const val TAG = "athena"
+        /** A 40 px box, the frame being 1 px per dp. */
+        private const val DRIFT_PX = 20f
     }
 }

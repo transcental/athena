@@ -1,6 +1,8 @@
 package dev.transcental.athena
 
 import java.time.Instant
+import kotlin.math.PI
+import kotlin.math.cos
 
 /** The moon's phase for the night clock, from the mean synodic month (good to within about a day). */
 object Moon {
@@ -14,9 +16,18 @@ object Moon {
         return ((days % SYNODIC_DAYS) + SYNODIC_DAYS) % SYNODIC_DAYS
     }
 
+    /** How far through the month it is: 0 at new moon, 0.5 at full, until 1. */
+    fun fraction(at: Instant): Double = age(at) / SYNODIC_DAYS
+
+    /**
+     * Where the edge between light and dark crosses the middle of a disc of radius 1 that is lit on the
+     * right: 1 with nothing lit, 0 at half, -1 fully lit. A waning moon is the mirror image.
+     */
+    fun terminator(fraction: Double): Double = cos(2 * PI * fraction)
+
     private val names = listOf(
-        "New moon", "Waxing crescent", "First quarter", "Waxing gibbous",
-        "Full moon", "Waning gibbous", "Last quarter", "Waning crescent",
+        "New moon", "Waxing crescent moon", "First quarter moon", "Waxing gibbous moon",
+        "Full moon", "Waning gibbous moon", "Last quarter moon", "Waning crescent moon",
     )
 
     /** One of eight phase names, each covering an eighth of the month centred on its moment. */
