@@ -957,9 +957,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         seq = next_seq(c)
                         display = dirs["display"] / f"{seq}.jpg"
                         display.write_bytes(jpeg)
+                        # The person as of now, in this transaction: the device may have joined another person while the
+                        # upload waited its turn or streamed in (a merge already moved this person's earlier photos)
+                        person_id = c.execute("SELECT person_id FROM clients WHERE id = ?", (cid,)).fetchone()["person_id"]
                         c.execute("INSERT INTO photos (id, seq, sha1, client_id, person_id, source, mime, bytes, received_at, taken_at,"
                                   " idempotency_key, original_path, display_path, immich_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')",
-                                  (photo_id, seq, sha1.hexdigest(), cid, client["person_id"], source, mime, size, auth.iso(auth.now()), taken,
+                                  (photo_id, seq, sha1.hexdigest(), cid, person_id, source, mime, size, auth.iso(auth.now()), taken,
                                    idempotency_key, str(original), str(display)))
                         if fresh["uploads_left"] is not None:
                             c.execute("UPDATE clients SET uploads_left = uploads_left - 1 WHERE id = ?", (cid,))
@@ -1001,9 +1004,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c, db.transaction(c):
             c.execute("DELETE FROM calendars WHERE client_id = ?", (client["id"],))
             row_ids = {}
+            # Read in the transaction, not from auth: a join may have moved this device since the request started
+            person_id = c.execute("SELECT person_id FROM clients WHERE id = ?", (client["id"],)).fetchone()["person_id"]
             for cal in body.calendars:
                 cur = c.execute("INSERT INTO calendars (client_id, person_id, external_id, name, colour, mode, last_synced_at) VALUES (?,?,?,?,?,?,?)",
-                                (client["id"], client["person_id"], cal.id, cal.name, cal.colour, cal.mode, stamp))
+                                (client["id"], person_id, cal.id, cal.name, cal.colour, cal.mode, stamp))
                 row_ids[cal.id] = (cur.lastrowid, cal.mode)
             for ev in body.events:
                 if ev.calendarId not in ids:

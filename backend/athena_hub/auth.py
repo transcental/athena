@@ -225,6 +225,10 @@ def merge_people(conn, from_id: int, into_id: int, actor: str | None) -> dict:
         old, new = f"person:{from_id}:", f"person:{into_id}:"
         conn.execute("UPDATE photos SET immich_uploader = ? || substr(immich_uploader, ?) WHERE person_id = ? AND immich_uploader LIKE ?",
                      (new, len(old) + 1, from_id, old + "%"))
+    # Passkey registrations they started carry the merged person's WebAuthn user id: finishing one would file a
+    # passkey under a handle that no longer leads anywhere, so they start again
+    conn.execute("DELETE FROM webauthn_challenges WHERE purpose = 'register' AND client_id IN"
+                 " (SELECT id FROM clients WHERE person_id = ?)", (from_id,))
     feedback = conn.execute("SELECT count(*) FROM feedback f JOIN clients cl ON cl.id = f.client_id WHERE cl.person_id = ?",
                             (from_id,)).fetchone()[0]
     counts = {table: conn.execute(f"UPDATE {table} SET person_id = ? WHERE person_id = ?", (into_id, from_id)).rowcount

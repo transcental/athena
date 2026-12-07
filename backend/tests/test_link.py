@@ -375,6 +375,21 @@ def test_cli_merges_people(hub, frame, web_settings, monkeypatch, capsys):
     assert db_rows(web_settings, "SELECT target FROM audit WHERE action = 'person_merged'") == [{"target": "2->3"}]
 
 
+def test_cli_merge_drops_the_merged_persons_half_done_passkey_registrations(hub, frame, admin_session, web_settings, monkeypatch):
+    pair_browser(hub, frame, person="Sam")
+    sam_session = session_of(hub)
+    sam_options = hub.post("/v1/web/passkey/register/options", headers=X).json()
+    use_session(hub, admin_session)
+    amber_options = hub.post("/v1/web/passkey/register/options", headers=X).json()
+    monkeypatch.setenv("ATHENA_DATA_DIR", str(web_settings.data_dir))
+    assert admin.main(["merge-people", "2", "1"]) == 0
+    # Sam's carried Sam's old handle; the survivor's own registration is untouched
+    use_session(hub, sam_session)
+    assert hub.post("/v1/web/passkey/register/verify", json={"credential": SoftAuthenticator().create(sam_options)}, headers=X).status_code == 400
+    use_session(hub, admin_session)
+    assert hub.post("/v1/web/passkey/register/verify", json={"credential": SoftAuthenticator().create(amber_options)}, headers=X).status_code == 201
+
+
 # ---- Migration ----------------------------------------------------------------------
 
 def test_existing_passkeys_get_their_persons_user_handle(tmp_path, monkeypatch):
