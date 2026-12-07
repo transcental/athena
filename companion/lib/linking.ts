@@ -56,3 +56,16 @@ export function joinedMessage(res: JoinResponse): string {
 export function meAfterJoin(me: Me | null, res: JoinResponse): Me {
   return { ...(me ?? {}), person: res.person, isAdmin: res.isAdmin };
 }
+
+/** Whether a join whose answer never arrived went through anyway: this device's person changed. Only a person id we
+ * knew before and can see now counts, so an unknown either side reads as "didn't". */
+export function joinWentThrough(before: Me | null, after: Me | null): boolean {
+  const was = before?.person?.id;
+  const now = after?.person?.id;
+  return was !== undefined && now !== undefined && String(was) !== String(now);
+}
+
+/** What Settings says when the join's answer was lost but /v1/me shows it worked. */
+export function joinedLateMessage(after: Me): string {
+  return `Linked: this phone is now ${after.person?.name || "your other device"}'s.`;
+}

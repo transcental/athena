@@ -13,6 +13,8 @@ import {
   displayCode,
   formatCountdown,
   joinConfirmMessage,
+  joinWentThrough,
+  joinedLateMessage,
   joinedMessage,
   linkCodeExpiry,
   meAfterJoin,
@@ -261,6 +263,18 @@ function LinkDevices({ me, onJoined }: { me: Me | null; onJoined: (me: Me) => vo
       setShown(null);
       setNote(joinedMessage(res));
     } catch (e) {
+      // The join may have gone through with its answer lost on the way back: if this phone's person changed, it did
+      if (e instanceof ApiError && e.status === 0) {
+        const after = await api.me().catch(() => null);
+        if (after && joinWentThrough(me, after)) {
+          await updateMe(after);
+          onJoined(after);
+          setCode('');
+          setShown(null);
+          setNote(joinedLateMessage(after));
+          return;
+        }
+      }
       setError(describeError(e, LINK_MESSAGES));
     } finally {
       setBusy(null);

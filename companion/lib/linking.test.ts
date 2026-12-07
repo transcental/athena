@@ -7,6 +7,8 @@ import {
   displayCode,
   formatCountdown,
   joinConfirmMessage,
+  joinWentThrough,
+  joinedLateMessage,
   joinedMessage,
   linkCodeExpiry,
   meAfterJoin,
@@ -64,4 +66,15 @@ test('the session takes the new person and admin rights when /v1/me fails after 
   const res = { person: { id: '1', name: 'Amber' }, isAdmin: true, merged: true };
   assert.deepEqual(meAfterJoin(me, res), { clientId: 'c1', deviceName: 'Phone', person: res.person, isAdmin: true });
   assert.deepEqual(meAfterJoin(null, res), { person: res.person, isAdmin: true });
+});
+
+test('a join whose answer was lost counts only when the person visibly changed', () => {
+  const before = { person: { id: '2', name: 'Carina' } };
+  assert.equal(joinWentThrough(before, { person: { id: '1', name: 'Amber' } }), true);
+  assert.equal(joinWentThrough(before, { person: { id: '2', name: 'Carina' } }), false);
+  assert.equal(joinWentThrough(null, { person: { id: '1', name: 'Amber' } }), false);
+  assert.equal(joinWentThrough(before, null), false);
+  assert.equal(joinWentThrough({}, { person: { id: '1', name: 'Amber' } }), false);
+  assert.match(joinedLateMessage({ person: { id: '1', name: 'Amber' } }), /now Amber's/);
+  assert.match(joinedLateMessage({ person: { name: '' } }), /your other device's/);
 });
