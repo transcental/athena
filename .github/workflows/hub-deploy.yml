@@ -1,0 +1,78 @@
+# Tests athena-hub on every push and pull request that touches backend/, and deploys it to Coolify after the tests pass
+# on a push to main (or a manual run on main). The Coolify address, API token and app id are secrets (the repo is
+# public); the deploy waits for Coolify to finish and then checks the hub's /healthz. A container that fails Coolify's
+# health check never replaces the running one.
+name: hub-deploy
+
+on:
+  push:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/hub-deploy.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/hub-deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, oldest first, so the newest commit is the one left running
+concurrency:
+  group: hub-deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Tests
+        run: uv run --frozen pytest -q
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Deploy and wait
+        env:
+          COOLIFY_URL: ${{ secrets.COOLIFY_URL }}
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          COOLIFY_HUB_APP: ${{ secrets.COOLIFY_HUB_APP }}
+          HUB: ${{ secrets.ATHENA_API_URL }}
+        run: |
+          if [ -z "$COOLIFY_URL" ] || [ -z "$COOLIFY_TOKEN" ] || [ -z "$COOLIFY_HUB_APP" ] || [ -z "$HUB" ]; then
+            echo "::notice::Coolify secrets missing: not deploying."; exit 0
+          fi
+          auth="Authorization: Bearer $COOLIFY_TOKEN"
+          dep=$(curl -fsS --max-redirs 0 -H "$auth" "$COOLIFY_URL/api/v1/deploy?uuid=$COOLIFY_HUB_APP&force=false" \
+                | python3 -c 'import json,sys; print(json.load(sys.stdin)["deployments"][0]["deployment_uuid"])') \
+            || { echo "::error::Coolify refused the deploy request"; exit 1; }
+          echo "queued deployment ${dep:0:8}"
+          for i in $(seq 1 90); do
+            status=$(curl -fsS --max-redirs 0 -H "$auth" "$COOLIFY_URL/api/v1/deployments/$dep" \
+                     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))') || status=unknown
+            case "$status" in
+              finished) echo "deployed after $((i * 10)) s"; break;;
+              failed|cancelled*) echo "::error::Coolify deployment $status (the running hub was left in place)"; exit 1;;
+            esac
+            sleep 10
+          done
+          [ "$status" = finished ] || { echo "::error::deployment still $status after 15 min"; exit 1; }
+          for i in $(seq 1 12); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' --max-redirs 0 "$HUB/healthz")" = 200 ] && { echo "hub healthy"; exit 0; }
+            sleep 5
+          done
+          echo "::error::the hub isn't answering /healthz after the deploy"; exit 1
