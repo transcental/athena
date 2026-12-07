@@ -125,6 +125,18 @@ def end_session(conn, token: str) -> None:
     conn.execute("UPDATE sessions SET revoked_at = ? WHERE token_sha256 = ? AND revoked_at IS NULL", (iso(now()), sha256(token)))
 
 
+def immich_key_changed(conn, person_id) -> None:
+    """A person set a new Immich key or no longer has one: forget that the old one was refused, and retry their photos
+    that were waiting on it or failed because of it."""
+    conn.execute("UPDATE people SET immich_key_status = NULL, immich_key_checked_at = NULL WHERE id = ?", (person_id,))
+    conn.execute("UPDATE photos SET key_refusals = 0, key_refused_at = NULL WHERE person_id = ?", (person_id,))
+    conn.execute("UPDATE photos SET immich_status = 'pending', next_attempt_at = NULL, attempts = 0, last_error = NULL, failed_at = NULL"
+                 " WHERE person_id = ? AND original_path IS NOT NULL AND ("
+                 " (immich_status IN ('pending', 'failed') AND last_error IN ('personal_key_rejected', 'personal_key_unreadable'))"
+                 " OR (immich_status = 'failed' AND last_error IN ('401', '403', 'NoPermission'))"
+                 " OR (immich_status = 'failed' AND last_error = '400' AND immich_uploader LIKE 'person:%'))", (person_id,))
+
+
 def revoke_client(conn, client_id: str, actor: str | None, action: str) -> bool:
     """Revokes a client and everything that hangs off it. Returns False if there was no active client with that id."""
     stamp = iso(now())
@@ -136,6 +148,14 @@ def revoke_client(conn, client_id: str, actor: str | None, action: str) -> bool:
     # A revoked frame's live pairing codes stop working too
     conn.execute("UPDATE pairing_codes SET expires_at = ? WHERE frame_client_id = ? AND used_at IS NULL", (stamp, client_id))
     audit(conn, actor, action, client_id)
+    # Pairing again makes a new person, so after their last device nobody could ever remove or replace their Immich key.
+    # Photos still waiting for it go up with the household's key.
+    person = conn.execute("SELECT person_id FROM clients WHERE id = ?", (client_id,)).fetchone()
+    if person and person[0] is not None and not conn.execute(
+            "SELECT 1 FROM clients WHERE person_id = ? AND revoked_at IS NULL", (person[0],)).fetchone():
+        if conn.execute("UPDATE people SET immich_key_enc = NULL WHERE id = ? AND immich_key_enc IS NOT NULL", (person[0],)).rowcount:
+            immich_key_changed(conn, person[0])
+            audit(conn, actor, "immich_key_clear", str(person[0]))
     return n == 1
 
 

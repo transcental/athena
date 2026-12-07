@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { immichKeyNote, showImmichKey } from './immichKey.ts';
+import { immichKeyIntro, immichKeyNote, showImmichKey, unpairMessage } from './immichKey.ts';
 import type { ImmichKeyState } from './restore.ts';
 
 test('a key that stopped working asks for a new one', () => {
@@ -30,4 +30,14 @@ test('a working key, and no key', () => {
   assert.equal(immichKeyNote({ available: true, set: true }).problem, false);
   assert.equal(immichKeyNote({ available: true, set: false, status: 'rejected' }).problem, false);
   assert.equal(immichKeyNote(undefined).text, "No key set: your photos are saved with the household's account.");
+});
+
+test('no invitation to add a key the hub would not take', () => {
+  assert.match(immichKeyIntro({ available: true, set: false }) ?? '', /^Add your own Immich API key/);
+  assert.equal(immichKeyIntro({ available: false, set: true, status: 'unreadable' }), null);
+});
+
+test('unpairing says what happens to a saved key and the photos waiting for it', () => {
+  assert.match(unpairMessage({ available: true, set: true }), /key is removed too, and photos still waiting .* go to the household's instead/);
+  for (const key of [undefined, { available: true, set: false }]) assert.doesNotMatch(unpairMessage(key), /Immich/);
 });

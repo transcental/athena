@@ -423,12 +423,19 @@ async function loadAimor() {
   $("aimor-grid").replaceChildren(...items.map(aimorTile));
 }
 
+// The button on an AiMOR photo, or null when there's nothing to do
+function aimorAction(status) {
+  if (!status) return "Add to Immich";
+  return status === "failed" ? "Try again" : null;
+}
+
 function aimorTile(p) {
   const img = el("img", { src: p.thumbUrl, alt: p.name, loading: "lazy", decoding: "async" });
   const thumb = el("div", { class: "thumb" }, img);
   img.addEventListener("error", () => thumb.replaceChildren("No preview"));
   const [label, tone] = p.immich ? (IMMICH[p.immich] || [p.immich, ""]) : ["Not in Immich", ""];
-  const add = p.immich ? null : el("button", { type: "button", class: "small", text: "Add to Immich", onclick: (e) => addToImmich(p, e.currentTarget) });
+  const action = aimorAction(p.immich);
+  const add = action && el("button", { type: "button", class: "small", text: action, onclick: (e) => addToImmich(p, e.currentTarget) });
   return el("figure", { class: "tile" }, thumb,
             el("figcaption", {}, el("div", { class: "meta" }, el("span", { class: `chip ${tone}`, text: label }),
                                     el("span", { class: "name", text: p.name })), add));
@@ -471,6 +478,7 @@ function showImmichKey(key) {
   state.me.immichKey = key;
   const v = immichKeyView(key);
   $("immich-form").classList.toggle("hidden", !v.show);
+  $("immich-intro").classList.toggle("hidden", !v.canSet);
   $("immich-set").classList.toggle("hidden", !v.canSet);
   $("immich-remove").classList.toggle("hidden", !v.canRemove);
   $("immich-state").textContent = v.text;
@@ -508,8 +516,13 @@ async function logout() {
   signedOut("Logged out.");
 }
 
+function unpairWarning(key) {
+  const text = "Remove this browser? Its passkey stops working too, and you'd need a new code from the frame.";
+  return key && key.set ? `${text} If it's your only device, your Immich key is removed too, and photos still waiting for your own Immich account go to the household's instead.` : text;
+}
+
 async function unpair() {
-  if (!confirm("Remove this browser? Its passkey stops working too, and you'd need a new code from the frame.")) return;
+  if (!confirm(unpairWarning(state.me.immichKey))) return;
   const res = await api("/v1/me", { method: "DELETE" });
   if (!res.ok && res.status !== 401) { toast(await errorText(res), true); return; }
   signedOut("This browser was removed.");

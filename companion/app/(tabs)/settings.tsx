@@ -6,7 +6,7 @@ import { Alert } from 'react-native';
 import { Body, Button, Card, ErrorText, Field, Screen, Title } from '../../components/ui';
 import { ApiError, api, describeError } from '../../lib/api';
 import { API_HOST } from '../../lib/config';
-import { immichKeyNote, showImmichKey } from '../../lib/immichKey';
+import { immichKeyIntro, immichKeyNote, showImmichKey, unpairMessage } from '../../lib/immichKey';
 import { RUNNING_UPDATE } from '../../lib/otaUpdates';
 import { signOut, updateMe, useSession, type Me } from '../../lib/session';
 
@@ -49,7 +49,7 @@ export default function Settings() {
   }
 
   function confirmUnpair() {
-    Alert.alert('Unpair this phone?', "It stops sending photos and calendars. Photos you've already sent stay on the frame.", [
+    Alert.alert('Unpair this phone?', unpairMessage(me?.immichKey), [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Unpair',
@@ -118,6 +118,7 @@ function ImmichKey({ me }: { me: Me }) {
   const isSet = me.immichKey?.set ?? false;
   const available = me.immichKey?.available ?? false;
   const status = immichKeyNote(me.immichKey);
+  const intro = immichKeyIntro(me.immichKey);
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -163,10 +164,7 @@ function ImmichKey({ me }: { me: Me }) {
   return (
     <Card>
       <Title>Immich</Title>
-      <Body muted>
-        Add your own Immich API key and the photos you send go to your Immich account, and still to the household album. The
-        household album has to be shared with your Immich account first.
-      </Body>
+      {intro ? <Body muted>{intro}</Body> : null}
       {status.problem ? <ErrorText>{status.text}</ErrorText> : <Body>{status.text}</Body>}
       {available ? (
         <Field

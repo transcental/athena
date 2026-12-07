@@ -104,8 +104,15 @@ add, or 400 or `no_permission` from the album add: limited permissions, a revoke
 photo is not failed and not sent with the household key: it stays pending with `last_error` `personal_key_rejected`
 (not counted towards the 20 tries), the person's `immichKey.status` becomes `rejected`, and that person's other photos
 wait with it while everyone else's carry on. The hub checks a refused key again every 6 hours and carries on if it
-passes. If one photo keeps being refused while the same key gets others through in between, the third refusal fails
-that photo alone and the key stays `ok`.
+passes. An upload refused because the person's account is over its quota (a 400 whose message mentions quota) is
+handled the same way. If one photo keeps being refused while the same key gets others through in between, the third refusal fails
+that photo alone and the key stays `ok` (refusals over quota don't count). Any other 400 from an upload with a personal
+key fails that photo.
+
+When a person's last device is revoked (unpaired, or revoked by an admin or the CLI), their saved key is deleted,
+because pairing again makes a new person who couldn't manage it. **Photos of theirs still waiting were meant for their
+own Immich account; they are then uploaded to the household's account with the household key.** The app and dashboard
+say so before unpairing.
 
 Photos waiting on a personal key are left out of the "photos not reaching Immich" alert and of `/healthz`
 `oldestPendingMinutes`. Instead Amber gets a Signal alert about them every 12 h for as long as it lasts, naming nobody.
@@ -132,7 +139,8 @@ Non-admins get 403 `forbidden`.
 - `POST /v1/admin/aimor/{sha1}/immich` → 201 `{photoId, immich: "pending"}`. Copies the original into the Immich upload
   queue as a photo of the admin's (`source` `aimor`, the admin's client and person, so a personal Immich key of theirs
   is used). It has no display copy, so it never shows in the frame's inbox. Adding one that was already added → 200
-  with its current status. 404 `not_found` (unknown, or the hub has no copy), 503 `not_configured` (no Immich),
+  with its current status. If that upload failed, it is retried from the start (200, `pending`), copying the original
+  again from the AiMOR copy if it was cleaned up; audited as `aimor_immich_retry`. 404 `not_found` (unknown, or the hub has no copy), 503 `not_configured` (no Immich),
   507 `low_disk`. Audited as `aimor_immich`.
 
 ## Frame

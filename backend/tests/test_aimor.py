@@ -987,3 +987,153 @@ def test_a_key_that_passes_the_check_but_cannot_upload_costs_no_photos(hub, web_
         recheck_round(web_settings, clock, lambda r: True)
     assert {r["immich_status"] for r in rows(web_settings, "SELECT * FROM photos")} == {"pending"}
     assert hub.get("/v1/me").json()["immichKey"]["status"] == "rejected"
+
+
+# ---- Final review: full accounts, unpairing, retrying AiMOR photos ------------------------
+
+def quota_error(message="Quota has been exceeded!"):
+    return httpx.Response(400, json={"message": message, "error": "Bad Request", "statusCode": 400})
+
+
+def test_a_full_personal_account_keeps_photos_waiting(hub, web_settings, admin_session, alerts, clock):
+    use_session(hub, admin_session)
+    set_key(hub)
+    big = photo(hub, X)
+    tried = []
+
+    def handler(request):
+        if request.url.path == "/api/users/me":
+            return httpx.Response(200, json={"id": "u1"})
+        if request.url.path == "/api/albums/album-1":
+            return httpx.Response(200, json=EDITOR)
+        if request.url.path == "/api/assets":
+            if big.encode() in request.content:
+                tried.append(request.headers["x-api-key"])
+                return quota_error()
+            return httpx.Response(201, json={"id": "asset"})
+        return httpx.Response(200, json=[{"success": True}])
+    # Small photos keep fitting in between, which would count against one the key was refused for
+    for n in range(1, immich.MAX_KEY_REFUSALS + 3):
+        run_worker(web_settings, handler)
+        run_worker(web_settings, handler)  # not again until the next recheck, though check_key passes
+        assert tried == [PERSONAL_KEY] * n
+        row = rows(web_settings, f"SELECT * FROM photos WHERE id = '{big}'")[0]
+        assert (row["immich_status"], row["attempts"], row["key_refusals"]) == ("pending", 0, 0)
+        assert hub.get("/v1/me").json()["immichKey"]["status"] == "rejected"
+        clock(hours=7)
+        photo(hub, X)
+    key_alert(web_settings, None)
+    assert len(alerts) == 1
+
+
+@pytest.mark.parametrize("change", ["save", "remove"])
+def test_other_400s_fail_the_photo_until_the_key_changes(hub, web_settings, admin_session, change):
+    use_session(hub, admin_session)
+    set_key(hub)
+    photo(hub, X)
+    run_worker(web_settings, lambda r: quota_error("Invalid file"))
+    assert rows(web_settings, "SELECT immich_status FROM photos") == [{"immich_status": "failed"}]
+    assert hub.get("/v1/me").json()["immichKey"]["status"] == "ok"
+    if change == "save":
+        set_key(hub)
+    else:
+        hub.delete("/v1/me/immich-key", headers=X)
+    assert rows(web_settings, "SELECT immich_status, attempts, failed_at FROM photos") == [
+        {"immich_status": "pending", "attempts": 0, "failed_at": None}]
+
+
+def test_a_full_household_account_fails_photos_as_before(hub, web_settings, admin_session):
+    use_session(hub, admin_session)
+    photo(hub, X)
+    run_worker(web_settings, lambda r: quota_error())
+    assert rows(web_settings, "SELECT immich_status, last_error FROM photos") == [{"immich_status": "failed", "last_error": "400"}]
+    set_key(hub)  # nothing to do with their key, so it isn't revived
+    assert rows(web_settings, "SELECT immich_status FROM photos") == [{"immich_status": "failed"}]
+
+
+@pytest.mark.parametrize("how", ["unpair", "admin", "direct"])
+def test_revoking_the_last_device_lets_go_of_the_key(hub, frame, web_settings, admin_session, how):
+    sam = pair_phone(hub, frame, person="Sam")
+    me = hub.get("/v1/me", headers=bearer(sam)).json()
+    person = me["person"]["id"]
+    with db.closing(db.connect(db_path(web_settings))) as c, db.transaction(c):
+        other, _ = auth.create_client(c, "phone", "Sam's tablet", person)
+    hub.app.state.immich_transport = immich_server()
+    assert hub.put("/v1/me/immich-key", json={"key": PERSONAL_KEY}, headers=bearer(sam)).status_code == 200
+    for _ in range(2):
+        photo(hub, bearer(sam))
+    run_worker(web_settings, immich_photos([], assets=403))
+
+    def has_key():
+        return rows(web_settings, f"SELECT immich_key_enc FROM people WHERE id = {person}")[0]["immich_key_enc"] is not None
+    # Another of their devices goes: they can still manage the key
+    with db.closing(db.connect(db_path(web_settings))) as c, db.transaction(c):
+        auth.revoke_client(c, other, None, "test")
+    assert has_key()
+    if how == "unpair":
+        assert hub.delete("/v1/me", headers=bearer(sam)).status_code == 204
+    elif how == "admin":
+        use_session(hub, admin_session)
+        assert hub.post(f"/v1/admin/clients/{me['clientId']}/revoke", headers=X).status_code == 204
+    else:
+        with db.closing(db.connect(db_path(web_settings))) as c, db.transaction(c):
+            auth.revoke_client(c, me["clientId"], None, "test")
+    assert not has_key()
+    assert rows(web_settings, f"SELECT immich_key_status FROM people WHERE id = {person}") == [{"immich_key_status": None}]
+    seen = []
+    asyncio.run(immich.upload_pending(web_settings, db_path(web_settings), transport=httpx.MockTransport(immich_photos(seen))))
+    assert {key for _, key in seen} == {"household-key"}
+    assert [r["immich_status"] for r in rows(web_settings, "SELECT * FROM photos")] == ["uploaded"] * 2
+
+
+@pytest.mark.parametrize("cleaned_up", [True, False])
+def test_a_failed_aimor_photo_can_be_tried_again(hub, frame, web_settings, admin_session, clock, cleaned_up):
+    report(hub, frame, ("a.jpg", A))
+    send(hub, frame, A)
+    use_session(hub, admin_session)
+    url = f"/v1/admin/aimor/{sha1(A)}/immich"
+    added = hub.post(url, headers=X).json()
+    run_worker(web_settings, immich_photos([], assets=400))
+    assert hub.get("/v1/admin/aimor").json()["items"][0]["immich"] == "failed"
+    if cleaned_up:
+        clock(days=8)
+        immich.cleanup(web_settings, db_path(web_settings))
+        assert rows(web_settings, "SELECT original_path FROM photos") == [{"original_path": None}]
+    r = hub.post(url, headers=X)
+    assert (r.status_code, r.json()) == (200, {"photoId": added["photoId"], "immich": "pending"})
+    row = rows(web_settings, "SELECT * FROM photos")[0]
+    assert Path(row["original_path"]).read_bytes() == A and (row["attempts"], row["failed_at"], row["last_error"]) == (0, None, None)
+    assert hub.post(url, headers=X).json() == r.json()
+    run_worker(web_settings, immich_photos([]))
+    assert hub.get("/v1/admin/aimor").json()["items"][0]["immich"] == "uploaded"
+    assert hub.post(url, headers=X).json()["immich"] == "uploaded"
+    assert len(rows(web_settings, "SELECT * FROM audit WHERE action = 'aimor_immich_retry'")) == 1
+
+
+def test_a_failed_aimor_photo_with_no_copy_left_is_404(hub, frame, web_settings, admin_session):
+    report(hub, frame, ("a.jpg", A))
+    send(hub, frame, A)
+    use_session(hub, admin_session)
+    hub.post(f"/v1/admin/aimor/{sha1(A)}/immich", headers=X)
+    Path(rows(web_settings, "SELECT original_path FROM photos")[0]["original_path"]).unlink()
+    execute(web_settings, "UPDATE photos SET immich_status = 'failed', original_path = NULL")
+    report(hub, frame)  # gone from the frame too
+    assert hub.post(f"/v1/admin/aimor/{sha1(A)}/immich", headers=X).status_code == 404
+    assert rows(web_settings, "SELECT immich_status FROM photos") == [{"immich_status": "failed"}]
+
+
+def test_dashboard_retry_button_and_unpair_warning():
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+    script = js_function("dashboard.js", "aimorAction") + js_function("dashboard.js", "unpairWarning") + """
+console.log(JSON.stringify([[null, "pending", "uploaded", "failed"].map(aimorAction),
+                            [undefined, { set: false }, { set: true }].map((k) => unpairWarning(k).includes("go to the household's instead"))]));"""
+    r = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == [["Add to Immich", None, None, "Try again"], [False, False, True]]
+
+
+def test_dashboard_hides_the_key_intro_in_remove_only_mode():
+    static = Path(immich.__file__).parent / "static"
+    assert '<p class="muted" id="immich-intro">Add your own' in (static / "dashboard.html").read_text()
+    assert '$("immich-intro").classList.toggle("hidden", !v.canSet);' in js_function("dashboard.js", "showImmichKey")

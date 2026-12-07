@@ -13,3 +13,16 @@ export function immichKeyNote(key: ImmichKeyState | undefined): { text: string; 
   if ((key.status ?? 'ok') !== 'ok') return { text: 'Your Immich key stopped working: set a new one or remove it.', problem: true };
   return { text: 'Your key is set.', problem: false };
 }
+
+/** How to add a key; nothing when the only thing left to do is remove one. */
+export function immichKeyIntro(key: ImmichKeyState | undefined): string | null {
+  if (!key?.available) return null;
+  return 'Add your own Immich API key and the photos you send go to your Immich account, and still to the household album. The household album has to be shared with your Immich account first.';
+}
+
+/** The unpair confirmation. Unpairing a person's last device removes their key (pairing again makes a new person). */
+export function unpairMessage(key: ImmichKeyState | undefined): string {
+  const text = "It stops sending photos and calendars. Photos you've already sent stay on the frame.";
+  if (!key?.set) return text;
+  return `${text} If it's your only device, your Immich key is removed too, and photos still waiting for your own Immich account go to the household's instead.`;
+}

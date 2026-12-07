@@ -46,6 +46,10 @@ class PersonalKeyRejected(Exception):
     pending with backoff; never sent with the household key instead."""
 
 
+class PersonalAccountFull(PersonalKeyRejected):
+    """The sender's own Immich account is over its quota: handled like a refused key, but never held against the photo."""
+
+
 class PersonalKeyUnreadable(Exception):
     """The sender's own Immich key can't be decrypted. Retried with backoff; never sent with the household key instead."""
 
@@ -189,6 +193,9 @@ async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.
                     conn.execute("UPDATE photos SET attempts=?, next_attempt_at=?, lease_until=NULL, last_error=?, immich_status=?, failed_at=? WHERE id=?",
                                  (attempts, iso(now() + timedelta(seconds=BACKOFF[min(attempts, len(BACKOFF)) - 1])), str(code)[:40],
                                   "failed" if permanent else "pending", iso(now()) if permanent else None, row["id"]))
+                    if permanent and row["immich_key_enc"]:
+                        # So that changing the key can tell whose refusal it was
+                        conn.execute("UPDATE photos SET immich_uploader=? WHERE id=?", (uploader, row["id"]))
                 log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": str(code)[:40], "permanent": bool(permanent)}))
                 # One person's account refusing a photo says nothing about anyone else's; anything else may be Immich itself
                 if not (row["immich_key_enc"] and refused):
@@ -211,28 +218,18 @@ def key_failed(db_path: Path, row, exc: Exception) -> None:
             if conn.execute("SELECT 1 FROM people WHERE id = ? AND immich_key_enc = ?", (row["person_id"], row["immich_key_enc"])).fetchone():
                 # It only counts against the photo again if the same key got another photo through in between. Passing
                 # check_key isn't enough: a key without upload permission passes every time.
-                counts = row["key_refused_at"] is None or conn.execute(
+                full = isinstance(exc, PersonalAccountFull)
+                counts = not full and (row["key_refused_at"] is None or conn.execute(
                     "SELECT 1 FROM photos WHERE immich_uploader = ? AND immich_status = 'uploaded' AND uploaded_at > ? LIMIT 1",
-                    (uploader_of(row), row["key_refused_at"])).fetchone() is not None
+                    (uploader_of(row), row["key_refused_at"])).fetchone() is not None)
                 refusals = row["key_refusals"] + counts
                 failed = counts and refusals >= MAX_KEY_REFUSALS
                 conn.execute("UPDATE photos SET key_refusals=?, key_refused_at=?, immich_status=?, failed_at=? WHERE id=?",
-                             (refusals, t, "failed" if failed else "pending", t if failed else None, row["id"]))
+                             (refusals, row["key_refused_at"] if full else t, "failed" if failed else "pending", t if failed else None, row["id"]))
                 if not failed:
                     conn.execute("UPDATE people SET immich_key_status = 'rejected', immich_key_checked_at = ? WHERE id = ?",
                                  (t, row["person_id"]))
     log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": code, "permanent": failed}))
-
-
-def key_changed(conn, person_id) -> None:
-    """A person set a new key or removed theirs: forget that the old one was refused, and retry their photos that were
-    waiting on it or failed because of it."""
-    conn.execute("UPDATE people SET immich_key_status = NULL, immich_key_checked_at = NULL WHERE id = ?", (person_id,))
-    conn.execute("UPDATE photos SET key_refusals = 0, key_refused_at = NULL WHERE person_id = ?", (person_id,))
-    conn.execute("UPDATE photos SET immich_status = 'pending', next_attempt_at = NULL, attempts = 0, last_error = NULL, failed_at = NULL"
-                 " WHERE person_id = ? AND original_path IS NOT NULL AND ("
-                 " (immich_status IN ('pending', 'failed') AND last_error IN ('personal_key_rejected', 'personal_key_unreadable'))"
-                 " OR (immich_status = 'failed' AND last_error IN ('401', '403', 'NoPermission')))", (person_id,))
 
 
 async def recheck_keys(settings, db_path: Path, transport=None) -> None:
@@ -261,6 +258,14 @@ async def send(client, settings, db_path: Path, row, asset_id: str | None, uploa
     return asset_id
 
 
+def over_quota(response: httpx.Response) -> bool:
+    """Immich's 400 {"message": "Quota has been exceeded!"}."""
+    try:
+        return "quota" in str(response.json()["message"]).lower()
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 async def send_as_person(client, settings, db_path: Path, row, asset_id: str | None, uploader: str) -> str:
     """send(), telling a refusal of the person's key or account apart from a problem with the photo."""
     try:
@@ -268,6 +273,8 @@ async def send_as_person(client, settings, db_path: Path, row, asset_id: str | N
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (401, 403):
             raise PersonalKeyRejected() from None
+        if exc.response.status_code == 400 and over_quota(exc.response):
+            raise PersonalAccountFull() from None
         raise
     try:
         await add_to_album(client, settings, asset_id)

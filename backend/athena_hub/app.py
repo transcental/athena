@@ -681,7 +681,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sealed = secretbox.encrypt(settings.secrets_key, key)
         with db.closing(conn()) as c, db.transaction(c):
             c.execute("UPDATE people SET immich_key_enc = ? WHERE id = ?", (sealed, client["person_id"]))
-            immich.key_changed(c, client["person_id"])
+            auth.immich_key_changed(c, client["person_id"])
             auth.audit(c, client["id"], "immich_key_set", str(client["person_id"]))
             return {"immichKey": immich_key_state(c, client["person_id"])}
 
@@ -692,7 +692,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c, db.transaction(c):
             if c.execute("UPDATE people SET immich_key_enc = NULL WHERE id = ? AND immich_key_enc IS NOT NULL",
                          (client["person_id"],)).rowcount:
-                immich.key_changed(c, client["person_id"])
+                auth.immich_key_changed(c, client["person_id"])
                 auth.audit(c, client["id"], "immich_key_clear", str(client["person_id"]))
         return Response(status_code=204)
 
@@ -1076,18 +1076,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "not_found")
         return FileResponse(row["thumb_path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
+    async def retry_aimor(client, row, photo) -> dict:
+        """A failed upload from the start, with its original copied again from the AiMOR one if retention deleted it."""
+        original = Path(photo["original_path"] or dirs["originals"] / f"{photo['id']}.{images.EXTENSIONS.get(photo['mime'], 'jpg')}")
+        if not original.is_file():
+            if not row["original_path"] or not Path(row["original_path"]).is_file():
+                raise HTTPException(404, "not_found")
+            if shutil.disk_usage(data).free < settings.min_free_bytes:
+                raise HTTPException(507, "low_disk")
+            tmp = dirs["tmp"] / secrets.token_hex(8)
+            try:
+                await run_in_threadpool(shutil.copyfile, row["original_path"], tmp)
+                tmp.rename(original)
+            finally:
+                tmp.unlink(missing_ok=True)
+        with db.closing(conn()) as c, db.transaction(c):
+            # Only once, if two clicks land together
+            if c.execute("UPDATE photos SET immich_status = 'pending', original_path = ?, attempts = 0, next_attempt_at = NULL, last_error = NULL,"
+                         " failed_at = NULL, immich_asset_id = NULL, immich_uploader = NULL, key_refusals = 0, key_refused_at = NULL"
+                         " WHERE id = ? AND immich_status = 'failed'", (str(original), photo["id"])).rowcount:
+                auth.audit(c, client["id"], "aimor_immich_retry", row["sha1"])
+            status = c.execute("SELECT immich_status FROM photos WHERE id = ?", (photo["id"],)).fetchone()[0]
+        return {"photoId": photo["id"], "immich": status}
+
     @app.post("/v1/admin/aimor/{sha1}/immich")
     async def admin_aimor_to_immich(sha1: str, response: Response, client=Depends(require_admin)):
         """Copies an AiMOR photo into the upload queue as the admin's own photo. It never reaches the frame's inbox
-        (it has no display copy). Adding one that was already added returns its status."""
+        (it has no display copy). Adding one that was already added returns its status, after retrying it if it failed."""
         with db.closing(conn()) as c:
             row = aimor_row(c, sha1)
-            if row["photo_id"]:
-                status = c.execute("SELECT immich_status FROM photos WHERE id = ?", (row["photo_id"],)).fetchone()
-                response.status_code = 200
-                return {"photoId": row["photo_id"], "immich": status[0] if status else None}
+            photo = c.execute("SELECT id, immich_status, original_path, mime FROM photos WHERE id = ?", (row["photo_id"],)).fetchone()
+        if row["photo_id"] and (photo is None or photo["immich_status"] != "failed"):
+            response.status_code = 200
+            return {"photoId": row["photo_id"], "immich": photo["immich_status"] if photo else None}
         if not settings.immich_enabled:
             raise HTTPException(503, "not_configured")
+        if photo:
+            response.status_code = 200
+            return await retry_aimor(client, row, photo)
         if not row["original_path"] or not Path(row["original_path"]).is_file():
             raise HTTPException(404, "not_found")
         if shutil.disk_usage(data).free < settings.min_free_bytes:
