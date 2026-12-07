@@ -56,21 +56,24 @@ class AimorSync(
 
     fun available() = folder.isDirectory
 
-    /** One run: list, then upload up to [PER_RUN] missing photos one at a time. */
-    fun sync(config: Config) {
+    /**
+     * One run: list, then upload up to [PER_RUN] missing photos one at a time. Returns true when a full batch went up
+     * cleanly and more are still waiting, so the caller can run again soon instead of in half an hour.
+     */
+    fun sync(config: Config): Boolean {
         val items = try {
             scan()
         } catch (e: Exception) {
             log("aimor scan failed", e)
             lastError = "scan: ${e.message ?: e.javaClass.simpleName}"
-            return
+            return false
         }
         val missing = try {
             parseMissing(send("${config.hubUrl}/v1/frame/aimor", config.hubToken, listBody(items).toRequestBody(JSON)))
         } catch (e: Exception) {
             log("aimor list failed", e)
             lastError = "list: ${describe(e)}"
-            return
+            return false
         }
         lastSync = clock()
         count = items.size
@@ -94,6 +97,7 @@ class AimorSync(
         uploaded += sent
         waiting = wanted.size - sent
         lastError = error
+        return moreSoon(sent, waiting, error)
     }
 
     /**
@@ -167,6 +171,9 @@ class AimorSync(
         /** An upload of up to 40 MB on the frame's Wi-Fi, with the hub's thumbnail on top. */
         private const val UPLOAD_TIMEOUT_MINUTES = 5L
         const val PER_RUN = 20
+
+        /** A backlog (say, a frame that just started sharing) goes up a batch a minute, not a batch every 30 minutes. */
+        fun moreSoon(sent: Int, waiting: Int, error: String?): Boolean = error == null && sent == PER_RUN && waiting > 0
         /** The hub's upload limit. */
         const val MAX_BYTES = 40L * 1024 * 1024
         /** Answers that mean the hub will never take this photo. */

@@ -4,6 +4,7 @@ import okhttp3.RequestBody
 import okio.Buffer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -220,5 +221,12 @@ class AimorSyncTest {
         assertEquals(2, fake.puts.size)
         assertEquals(3, s.waiting)
         assertTrue(s.lastError!!.contains("507"))
+    }
+
+    @Test fun aBacklogGoesUpABatchAMinute() {
+        assertTrue(AimorSync.moreSoon(AimorSync.PER_RUN, 240, null))
+        assertFalse(AimorSync.moreSoon(AimorSync.PER_RUN, 0, null))          // all done
+        assertFalse(AimorSync.moreSoon(AimorSync.PER_RUN - 1, 5, null))      // a short batch: something got in the way
+        assertFalse(AimorSync.moreSoon(AimorSync.PER_RUN, 240, "upload x: HTTP 507"))
     }
 }

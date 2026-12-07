@@ -225,13 +225,16 @@ class HomeActivity : Activity() {
         if (changed) main.post { refreshText() }
     }
 
-    /** On [aimorThread], checked each minute: the AiMOR app's photos to the hub every 30 minutes. */
+    /**
+     * On [aimorThread], checked each minute: the AiMOR app's photos to the hub every 30 minutes, or again a minute later
+     * while a backlog is going up.
+     */
     private fun aimorTick() {
         val c = config
         val now = SystemClock.elapsedRealtime()
         if (!clockValid() || !c.hasHub || !c.shareAimor || !due(lastAimor, 1800, now) || !aimorSync.available()) return
-        aimorSync.sync(c)
-        lastAimor = now
+        val more = aimorSync.sync(c)
+        lastAimor = if (more) now - (1800 - 60) * 1000L else now
     }
 
     private fun photoTick() {
