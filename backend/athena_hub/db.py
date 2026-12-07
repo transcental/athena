@@ -104,6 +104,13 @@ MIGRATIONS = [
     );
     ALTER TABLE people ADD COLUMN immich_key_enc TEXT;
     """,
+    # Whether Immich turned a person's own key away ('rejected'), and when Amber was last told. Which key uploaded a
+    # photo's asset ("household" or "person:<id>:<key hash>"), so a retry adds it to the album with that same key.
+    """
+    ALTER TABLE people ADD COLUMN immich_key_status TEXT;
+    ALTER TABLE people ADD COLUMN immich_key_alerted_at TEXT;
+    ALTER TABLE photos ADD COLUMN immich_uploader TEXT;
+    """,
 ]
 
 

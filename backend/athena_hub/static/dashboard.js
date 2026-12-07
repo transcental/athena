@@ -44,6 +44,7 @@ const MESSAGES = {
   no_person: "This browser isn't linked to a person.",
   invalid_key: "Immich didn't accept that key. Check you copied all of it.",
   album_not_shared: "That key works, but your account can't see the household album. Ask Amber to share it with you.",
+  album_not_shared_as_editor: "Your account can see the household album but can't add to it. Ask Amber to make you an editor of it.",
   immich_unreachable: "Couldn't reach Immich. Try again in a bit.",
   not_found: "That photo is gone.",
 };
@@ -461,7 +462,11 @@ function showImmichKey(key) {
   $("immich-form").classList.toggle("hidden", !available);
   if (!available) return;
   state.me.immichKey = key;
-  $("immich-state").textContent = key.set ? "Your key is set: photos you send go to your Immich account." : "No key set: photos you send are saved with the household's account.";
+  const rejected = key.set && key.status === "rejected";
+  $("immich-state").textContent = rejected ? "Your Immich key stopped working: set a new one or remove it."
+    : key.set ? "Your key is set: photos you send go to your Immich account." : "No key set: photos you send are saved with the household's account.";
+  $("immich-state").classList.toggle("error", rejected);
+  $("immich-state").classList.toggle("muted", !rejected);
   $("immich-remove").classList.toggle("hidden", !key.set);
 }
 
@@ -486,7 +491,7 @@ async function removeImmichKey() {
   if (!confirm("Remove your Immich key? Photos you send are then saved with the household's account.")) return;
   const res = await api("/v1/me/immich-key", { method: "DELETE" });
   if (!res.ok) { toast(await errorText(res), true); return; }
-  showImmichKey({ ...state.me.immichKey, set: false });
+  showImmichKey({ ...state.me.immichKey, set: false, status: "ok" });
   toast("Key removed.");
 }
 

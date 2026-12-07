@@ -26,6 +26,8 @@ class Settings:
     admin_persons: frozenset[int] = frozenset()
 
     max_photo_bytes: int = 40 * 1024 * 1024
+    # All the AiMOR originals a frame has sent, together
+    max_aimor_bytes: int = 5 * 1024 ** 3
     # Over-the-air update files (JS bundles, images, fonts) published by CI
     max_update_asset_bytes: int = 50 * 1024 * 1024
     min_free_bytes: int = 5 * 1024 ** 3
@@ -79,6 +81,7 @@ def from_env() -> Settings:
         signal_to=env("ATHENA_SIGNAL_TO", ""),
         bootstrap_clients=env("ATHENA_BOOTSTRAP_CLIENTS", ""),
         admin_persons=parse_ids(env("ATHENA_ADMIN_PERSONS", "")),
+        max_aimor_bytes=int(env("ATHENA_MAX_AIMOR_BYTES", str(5 * 1024 ** 3))),
     )
 
 

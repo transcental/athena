@@ -210,7 +210,12 @@ class MeUpdate(BaseModel):
 
 
 class ImmichKey(BaseModel):
-    key: str = Field(min_length=1, max_length=200)
+    # Checked against IMMICH_KEY_RE after trimming; the looser cap here only stops absurd bodies
+    key: str = Field(max_length=1000)
+
+
+# Printable ASCII, no spaces: what Immich keys are, and all an HTTP header can carry
+IMMICH_KEY_RE = re.compile(r"[\x21-\x7e]{1,200}")
 
 
 class AimorItem(BaseModel):
@@ -629,8 +634,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def immich_key_state(c, person_id) -> dict:
         """Whether this person can set their own Immich key, and whether they have. Never the key itself."""
-        row = c.execute("SELECT immich_key_enc IS NOT NULL FROM people WHERE id = ?", (person_id,)).fetchone()
-        return {"available": settings.personal_keys_enabled, "set": bool(row and row[0])}
+        row = c.execute("SELECT immich_key_enc IS NOT NULL, immich_key_status FROM people WHERE id = ?", (person_id,)).fetchone()
+        is_set = bool(row and row[0])
+        return {"available": settings.personal_keys_enabled, "set": is_set,
+                "status": "rejected" if is_set and row[1] == "rejected" else "ok"}
+
+    def key_changed(c, person_id) -> None:
+        """A new key, or none: the person's photos waiting on a refused or unreadable key may go straight away."""
+        c.execute("UPDATE people SET immich_key_status = NULL, immich_key_alerted_at = NULL WHERE id = ?", (person_id,))
+        c.execute("UPDATE photos SET next_attempt_at = NULL, attempts = 0 WHERE person_id = ? AND immich_status = 'pending'"
+                  " AND last_error IN ('personal_key_rejected', 'personal_key_unreadable')", (person_id,))
 
     @app.get("/v1/me")
     def me(client=Depends(require("me"))):
@@ -657,8 +670,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if client["person_id"] is None:
             raise HTTPException(400, "no_person")
         key = body.key.strip()
-        if not key or not all(ch.isprintable() for ch in key):
-            raise HTTPException(422, "invalid_request")
+        if not IMMICH_KEY_RE.fullmatch(key):
+            raise HTTPException(422, "invalid_key")
         if not immich_key_sets.hit(client["id"]):
             raise HTTPException(429, "rate_limited", headers={"Retry-After": "600"})
         try:
@@ -668,6 +681,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sealed = secretbox.encrypt(settings.secrets_key, key)
         with db.closing(conn()) as c, db.transaction(c):
             c.execute("UPDATE people SET immich_key_enc = ? WHERE id = ?", (sealed, client["person_id"]))
+            key_changed(c, client["person_id"])
             auth.audit(c, client["id"], "immich_key_set", str(client["person_id"]))
             return {"immichKey": immich_key_state(c, client["person_id"])}
 
@@ -678,6 +692,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c, db.transaction(c):
             if c.execute("UPDATE people SET immich_key_enc = NULL WHERE id = ? AND immich_key_enc IS NOT NULL",
                          (client["person_id"],)).rowcount:
+                key_changed(c, client["person_id"])
                 auth.audit(c, client["id"], "immich_key_clear", str(client["person_id"]))
         return Response(status_code=204)
 
@@ -701,7 +716,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/me/photos")
     def my_photos(limit: int = 50, client=Depends(require("me"))):
         with db.closing(conn()) as c:
-            rows = c.execute("SELECT id, seq, received_at, immich_status, hidden_at FROM photos WHERE person_id = ? ORDER BY seq DESC LIMIT ?",
+            # AiMOR photos an admin added to Immich were never sent from their devices, and have no preview
+            rows = c.execute("SELECT id, seq, received_at, immich_status, hidden_at FROM photos WHERE person_id = ? AND source != 'aimor'"
+                             " ORDER BY seq DESC LIMIT ?",
                              (client["person_id"], max(1, min(limit, 200)))).fetchall()
         return {"items": [{"id": r["id"], "seq": r["seq"], "receivedAt": r["received_at"], "immich": r["immich_status"],
                            "hidden": r["hidden_at"] is not None, "thumbUrl": f"/v1/me/photos/{r['id']}/thumb.jpg"} for r in rows]}
@@ -1258,15 +1275,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not SHA1_RE.fullmatch(sha1):
             raise HTTPException(400, "bad_sha1")
         with db.closing(conn()) as c:
-            row = c.execute("SELECT original_path FROM aimor_photos WHERE sha1 = ?", (sha1,)).fetchone()
+            row = c.execute("SELECT original_path, bytes FROM aimor_photos WHERE sha1 = ?", (sha1,)).fetchone()
         if row is None:
             raise HTTPException(404, "not_listed")
         if row["original_path"] and Path(row["original_path"]).is_file():
             response.status_code = 200
             return {"sha1": sha1}
+        def check_room(size: int) -> None:
+            # A cap on all the AiMOR copies together, so a stolen frame token can't fill the disk
+            with db.closing(conn()) as c:
+                held = c.execute("SELECT coalesce(sum(bytes), 0) FROM aimor_photos WHERE original_path IS NOT NULL").fetchone()[0]
+            if held + size > settings.max_aimor_bytes:
+                raise HTTPException(507, "aimor_full")
+
         async with upload_turn(client["id"]):
             if shutil.disk_usage(data).free < settings.min_free_bytes:
                 raise HTTPException(507, "low_disk")
+            check_room(row["bytes"])
             tmp = dirs["tmp"] / secrets.token_hex(8)
             original = thumb = None
             stored = False
@@ -1283,6 +1308,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         f.write(chunk)
                 if digest.hexdigest() != sha1:
                     raise HTTPException(400, "hash_mismatch")
+                check_room(size)
                 mime = images.sniff(head)
                 if mime is None:
                     raise HTTPException(415, "unsupported_type")

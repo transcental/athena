@@ -242,29 +242,37 @@ def test_added_aimor_photo_uploads_as_the_admin(hub, frame, web_settings, admin_
 
 # ---- People's own Immich keys -----------------------------------------------------------
 
-def immich_server(users=200, album=200, seen=None):
+EDITOR = {"id": "album-1", "ownerId": "u-amber", "owner": {"id": "u-amber"},
+          "albumUsers": [{"user": {"id": "u-viewer"}, "role": "viewer"}, {"user": {"id": "u1"}, "role": "editor"}]}
+
+
+def immich_server(users=200, album=200, seen=None, album_body=EDITOR, user_id="u1"):
     def handler(request: httpx.Request):
         if seen is not None:
             seen.append((request.method, request.url.path, request.headers.get("x-api-key")))
         if request.url.path == "/api/users/me":
-            return httpx.Response(users, json={"id": "u1"})
+            return httpx.Response(users, json={"id": user_id})
         if request.url.path == "/api/albums/album-1":
-            return httpx.Response(album, json={"id": "album-1"})
+            return httpx.Response(album, json=album_body)
         return httpx.Response(404)
     return httpx.MockTransport(handler)
 
 
+def key_state(set_=False, status="ok", available=True):
+    return {"available": available, "set": set_, "status": status}
+
+
 def test_setting_a_personal_key(hub, frame, web_settings, admin_session, caplog):
     use_session(hub, admin_session)
-    assert hub.get("/v1/me").json()["immichKey"] == {"available": True, "set": False}
+    assert hub.get("/v1/me").json()["immichKey"] == key_state()
     seen = []
     hub.app.state.immich_transport = immich_server(seen=seen)
     with caplog.at_level(logging.DEBUG):
         r = hub.put("/v1/me/immich-key", json={"key": f"  {PERSONAL_KEY} "}, headers=X)
-    assert r.status_code == 200 and r.json() == {"immichKey": {"available": True, "set": True}}
+    assert r.status_code == 200 and r.json() == {"immichKey": key_state(True)}
     assert seen == [("GET", "/api/users/me", PERSONAL_KEY), ("GET", "/api/albums/album-1", PERSONAL_KEY)]
     me = hub.get("/v1/me")
-    assert me.json()["immichKey"] == {"available": True, "set": True}
+    assert me.json()["immichKey"] == key_state(True)
     # Never handed back, logged or stored in the clear
     assert PERSONAL_KEY not in me.text and PERSONAL_KEY not in r.text and PERSONAL_KEY not in caplog.text
     stored = rows(web_settings, "SELECT immich_key_enc FROM people WHERE id = 1")[0]["immich_key_enc"]
@@ -275,7 +283,7 @@ def test_setting_a_personal_key(hub, frame, web_settings, admin_session, caplog)
 
     assert hub.put("/v1/me/immich-key", json={"key": PERSONAL_KEY}).status_code == 403  # CSRF
     assert hub.delete("/v1/me/immich-key", headers=X).status_code == 204
-    assert hub.get("/v1/me").json()["immichKey"] == {"available": True, "set": False}
+    assert hub.get("/v1/me").json()["immichKey"] == key_state()
 
 
 @pytest.mark.parametrize("users, album, status, detail", [
@@ -305,8 +313,9 @@ def test_unreachable_immich(hub, frame):
 def test_personal_key_rules(hub, frame, web_settings):
     phone = pair_phone(hub, frame, person="Sam")
     hub.app.state.immich_transport = immich_server()
-    for bad in ["", "x" * 201, "key\nwith a newline", "   "]:
-        assert hub.put("/v1/me/immich-key", json={"key": bad}, headers=bearer(phone)).status_code == 422, bad
+    for bad in ["", "x" * 201, "key\nwith a newline", "   ", "two words", "clé-non-ascii", "ключ", "tab\there"]:
+        r = hub.put("/v1/me/immich-key", json={"key": bad}, headers=bearer(phone))
+        assert (r.status_code, r.json()) == (422, {"detail": "invalid_key"}), bad
     # A client with no person behind it
     with db.closing(db.connect(db_path(web_settings))) as c, db.transaction(c):
         orphan = auth.create_client(c, "phone", "orphan")[1]
@@ -324,7 +333,7 @@ def test_personal_keys_need_immich_and_the_secrets_key(web_settings, change):
     with TestClient(create_app(replace(web_settings, admin_persons=frozenset(), **change))) as c:
         phone = pair_phone(c, make_token(web_settings, "frame"), person="Sam")
         c.app.state.immich_transport = immich_server()
-        assert c.get("/v1/me", headers=bearer(phone)).json()["immichKey"] == {"available": False, "set": False}
+        assert c.get("/v1/me", headers=bearer(phone)).json()["immichKey"] == key_state(available=False)
         r = c.put("/v1/me/immich-key", json={"key": PERSONAL_KEY}, headers=bearer(phone))
         assert (r.status_code, r.json()) == (503, {"detail": "not_configured"})
 
@@ -377,3 +386,163 @@ def test_unreadable_personal_key_backs_off(hub, frame, web_settings, admin_sessi
     assert row["immich_status"] == "pending" and row["attempts"] == 2 and row["last_error"] == "personal_key_unreadable"
     assert row["next_attempt_at"]
     assert PERSONAL_KEY not in caplog.text and SECRETS_KEY not in caplog.text
+
+
+# ---- Review fixes: album roles, refused keys, which key uploaded, the AiMOR cap ----------
+
+@pytest.mark.parametrize("album_body, user_id, ok", [
+    (EDITOR, "u1", True), (EDITOR, "u-amber", True), (EDITOR, "u-viewer", False), (EDITOR, "u-stranger", False),
+    ({"id": "album-1", "ownerId": "u1", "albumUsers": []}, "u1", True), ({"id": "album-1"}, "u1", False),
+])
+def test_the_key_must_be_able_to_add_to_the_album(hub, frame, album_body, user_id, ok):
+    phone = pair_phone(hub, frame, person="Sam")
+    hub.app.state.immich_transport = immich_server(album_body=album_body, user_id=user_id)
+    r = hub.put("/v1/me/immich-key", json={"key": PERSONAL_KEY}, headers=bearer(phone))
+    if ok:
+        assert r.status_code == 200
+    else:
+        assert (r.status_code, r.json()) == (422, {"detail": "album_not_shared_as_editor"})
+        assert hub.get("/v1/me", headers=bearer(phone)).json()["immichKey"]["set"] is False
+
+
+def set_key(hub, key=PERSONAL_KEY):
+    hub.app.state.immich_transport = immich_server()
+    assert hub.put("/v1/me/immich-key", json={"key": key}, headers=X).status_code == 200
+
+
+def run_worker(settings, handler):
+    with db.closing(db.connect(db_path(settings))) as c:
+        c.execute("UPDATE photos SET next_attempt_at = NULL")
+    asyncio.run(immich.upload_pending(settings, db_path(settings), transport=httpx.MockTransport(handler)))
+
+
+def immich_photos(handler_log, assets=201, album=200, album_error=None):
+    """A fake Immich for the worker: records (path, key) and answers uploads and album adds."""
+    def handler(request: httpx.Request):
+        handler_log.append((request.url.path, request.headers["x-api-key"]))
+        if request.url.path == "/api/assets":
+            return httpx.Response(assets, json={"id": f"asset-{len(handler_log)}", "status": "created"})
+        if album_error:
+            return httpx.Response(200, json=[{"success": False, "error": album_error}])
+        return httpx.Response(album, json=[{"success": True}])
+    return handler
+
+
+@pytest.mark.parametrize("assets, album_error", [(401, None), (403, None), (201, "no_permission")])
+def test_a_refused_personal_key_keeps_photos_waiting(hub, frame, web_settings, admin_session, monkeypatch, assets, album_error):
+    alerts = []
+
+    async def fake_alert(settings, title, message):
+        alerts.append(f"{title}\n{message}")
+    monkeypatch.setattr(immich, "alert", fake_alert)
+    use_session(hub, admin_session)
+    set_key(hub)
+    photo = hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=X).json()["id"]
+    seen = []
+    for _ in range(3):
+        run_worker(web_settings, immich_photos(seen, assets=assets, album_error=album_error))
+    assert seen and all(key == PERSONAL_KEY for _, key in seen)  # never the household key
+    row = rows(web_settings, "SELECT immich_status, last_error, attempts FROM photos")[0]
+    assert row == {"immich_status": "pending", "last_error": "personal_key_rejected", "attempts": 3}
+    assert hub.get("/v1/me").json()["immichKey"] == key_state(True, "rejected")
+    # One alert in 12 hours, naming the person by id and never the key
+    assert alerts == ["athena: a personal Immich key stopped working\nImmich refused person 1's own key."
+                      " Their photos wait until they set a new key or remove it."]
+
+    # A new key clears it, and the waiting photo goes straight away with it
+    set_key(hub, "replacement-key-0123456789")
+    assert hub.get("/v1/me").json()["immichKey"] == key_state(True)
+    with db.closing(db.connect(db_path(web_settings))) as c:
+        assert tuple(c.execute("SELECT next_attempt_at, attempts FROM photos").fetchone()) == (None, 0)
+    seen.clear()
+    asyncio.run(immich.upload_pending(web_settings, db_path(web_settings), transport=httpx.MockTransport(immich_photos(seen))))
+    assert {key for _, key in seen} == {"replacement-key-0123456789"}
+    assert rows(web_settings, "SELECT id, immich_status FROM photos") == [{"id": photo, "immich_status": "uploaded"}]
+
+
+def test_removing_a_refused_key_sends_with_the_household_key(hub, frame, web_settings, admin_session, monkeypatch):
+    monkeypatch.setattr(immich, "alert", lambda *a: asyncio.sleep(0))
+    use_session(hub, admin_session)
+    set_key(hub)
+    hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=X)
+    run_worker(web_settings, immich_photos([], assets=403))
+    assert hub.delete("/v1/me/immich-key", headers=X).status_code == 204
+    assert hub.get("/v1/me").json()["immichKey"] == key_state()
+    seen = []
+    asyncio.run(immich.upload_pending(web_settings, db_path(web_settings), transport=httpx.MockTransport(immich_photos(seen))))
+    assert seen == [("/api/assets", "household-key"), ("/api/albums/album-1/assets", "household-key")]
+
+
+def test_a_retry_adds_to_the_album_with_the_key_that_uploaded(hub, frame, web_settings, admin_session):
+    use_session(hub, admin_session)
+    set_key(hub)
+    hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=X)
+    seen = []
+    run_worker(web_settings, immich_photos(seen, album=503))
+    row = rows(web_settings, "SELECT immich_asset_id, immich_uploader FROM photos")[0]
+    assert row["immich_asset_id"] == "asset-1" and row["immich_uploader"].startswith("person:1:")
+    assert PERSONAL_KEY not in row["immich_uploader"]
+    # Same key: only the album add is retried, with it
+    seen.clear()
+    run_worker(web_settings, immich_photos(seen, album=503))
+    assert seen == [("/api/albums/album-1/assets", PERSONAL_KEY)]
+    # Key removed: uploaded again as the household, then added with that key
+    hub.delete("/v1/me/immich-key", headers=X)
+    seen.clear()
+    run_worker(web_settings, immich_photos(seen))
+    assert seen == [("/api/assets", "household-key"), ("/api/albums/album-1/assets", "household-key")]
+    row = rows(web_settings, "SELECT immich_status, immich_asset_id, immich_uploader FROM photos")[0]
+    assert row == {"immich_status": "uploaded", "immich_asset_id": "asset-1", "immich_uploader": "household"}
+
+
+def test_a_replaced_key_uploads_again(hub, frame, web_settings, admin_session):
+    use_session(hub, admin_session)
+    hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=X)
+    seen = []
+    run_worker(web_settings, immich_photos(seen, album=503))
+    assert rows(web_settings, "SELECT immich_uploader FROM photos")[0]["immich_uploader"] == "household"
+    set_key(hub)
+    seen.clear()
+    run_worker(web_settings, immich_photos(seen))
+    assert seen == [("/api/assets", PERSONAL_KEY), ("/api/albums/album-1/assets", PERSONAL_KEY)]
+    # Replaced (even by the same key): a new upload with it
+    set_key(hub)
+    with db.closing(db.connect(db_path(web_settings))) as c:
+        c.execute("UPDATE photos SET immich_status = 'pending'")
+    seen.clear()
+    run_worker(web_settings, immich_photos(seen))
+    assert seen[0] == ("/api/assets", PERSONAL_KEY)
+
+
+def test_photos_from_before_uploaders_were_recorded_count_as_household(hub, frame, web_settings):
+    phone = pair_phone(hub, frame, person="Sam")
+    hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=bearer(phone))
+    with db.closing(db.connect(db_path(web_settings))) as c:
+        c.execute("UPDATE photos SET immich_asset_id = 'old-asset', immich_uploader = NULL")
+    seen = []
+    run_worker(web_settings, immich_photos(seen))
+    assert seen == [("/api/albums/album-1/assets", "household-key")]
+
+
+def test_aimor_originals_have_a_total_cap(web_settings, frame):
+    with TestClient(create_app(replace(web_settings, admin_persons=frozenset(), max_aimor_bytes=len(A) + len(B) - 1))) as c:
+        report(c, frame, ("a.jpg", A), ("b.png", B))
+        assert send(c, frame, A).status_code == 201
+        r = send(c, frame, B)
+        assert (r.status_code, r.json()) == (507, {"detail": "aimor_full"})
+        assert sorted(p.name for p in (Path(web_settings.data_dir) / "aimor").iterdir()) == sorted([f"{sha1(A)}.jpg", f"{sha1(A)}.thumb.jpg"])
+        # Listed smaller than it is: caught once the bytes are in
+        report(c, frame, ("b.png", B), ("c.jpg", C))
+        c.put("/v1/frame/aimor", json={"items": [{"sha1": sha1(B), "name": "b.png", "bytes": 1},
+                                                 {"sha1": sha1(C), "name": "c.jpg", "bytes": len(C)}]}, headers=bearer(frame))
+        assert send(c, frame, B).status_code == 201  # A was dropped from the list, so there's room again
+    assert Settings(data_dir=Path("/x")).max_aimor_bytes == 5 * 1024 ** 3
+
+
+def test_added_aimor_photos_are_not_in_my_photos(hub, frame, web_settings, admin_session):
+    report(hub, frame, ("a.jpg", A))
+    send(hub, frame, A)
+    use_session(hub, admin_session)
+    hub.post(f"/v1/admin/aimor/{sha1(A)}/immich", headers=X)
+    mine = hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=X).json()["id"]
+    assert [p["id"] for p in hub.get("/v1/me/photos").json()["items"]] == [mine]

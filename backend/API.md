@@ -53,9 +53,11 @@ id from `python -m athena_hub.admin clients` or the dashboard's You tab, then se
 
 ## People and their things
 
-- `GET /v1/me` (phone, browser) → `{clientId, deviceName, person, isAdmin, immichKey: {available, set}}`; `PATCH /v1/me`;
-  `DELETE /v1/me` (unpair). `immichKey.available` is true when the hub can take personal Immich keys (below);
-  `set` says whether the caller's person has one. The key itself is never returned.
+- `GET /v1/me` (phone, browser) → `{clientId, deviceName, person, isAdmin, immichKey: {available, set, status}}`;
+  `PATCH /v1/me`; `DELETE /v1/me` (unpair). `immichKey.available` is true when the hub can take personal Immich keys
+  (below); `set` says whether the caller's person has one; `status` is `rejected` when Immich has since turned that key
+  away, else `ok`. The key itself is never returned.
+- `GET /v1/me/photos` leaves out AiMOR photos an admin added to Immich (they were never sent from a device).
 - `POST /v1/photos` (phone, browser, visitor, receiver): raw image body, optional `Idempotency-Key` →
   201 `{id, seq, sha1}`. A client's uploads are handled one at a time: a request that arrives while another from the same
   client is in flight waits its turn (up to 60 s, then 429 `one_at_a_time` with `Retry-After`). A repeated
@@ -81,19 +83,29 @@ makes the stored keys unreadable: photos from those people then wait with `last_
 (retried with the usual backoff, then failed after 20 tries; never sent with the household key instead) until they
 set their key again.
 
-- `PUT /v1/me/immich-key` (phone, browser) `{key}` (1–200 printable characters, trimmed) → `{immichKey: {available, set}}`.
-  The hub checks the key with Immich first, with a 10 s timeout: `GET /api/users/me` must answer 200, and
-  `GET /api/albums/<household album>` must answer 200 (the household album has to be shared with that account, with
-  permission to add photos).
-  - 422 `invalid_key` (Immich refused the key), `album_not_shared` (the key works but can't see the album),
-    `invalid_request` (empty, too long or not printable). 502 `immich_unreachable` (Immich down or answering 5xx).
+- `PUT /v1/me/immich-key` (phone, browser) `{key}` → `{immichKey: {available, set, status}}`. After trimming, the key
+  must be 1–200 printable ASCII characters with no spaces, else 422 `invalid_key` (checked before the rate limit).
+  The hub then checks it with Immich, with a 10 s timeout: `GET /api/users/me` must answer 200, and
+  `GET /api/albums/<household album>?withoutAssets=true` must answer 200 with that user as the album's owner or as an
+  `editor` in `albumUsers` (a viewer can't add photos).
+  - 422 `invalid_key` (Immich refused the key), `album_not_shared` (the key can't see the album),
+    `album_not_shared_as_editor` (it can see it but can't add to it). 502 `immich_unreachable` (Immich down or 5xx).
   - 400 `no_person` for a client without a person. 503 `not_configured` without `ATHENA_SECRETS_KEY` or Immich.
   - 10 checks per hour per client, then 429 `rate_limited`.
 - `DELETE /v1/me/immich-key` (phone, browser) → 204. 400 `no_person` for a client without a person.
+- Saving a new key or removing it clears a `rejected` status, and the person's photos that were waiting on their key
+  are tried again straight away (with the new key, or the household key after removal).
 
 The key needs the Immich permissions `user.read`, `album.read`, `asset.upload` and `albumAsset.create` (or all).
-Only the first two can be checked when it is set; a key without upload rights fails at the first upload (a 403
-from Immich, which fails that photo for good, like any other 4xx).
+Only the first two can be checked when it is set. If Immich later turns the key away (401/403 on the upload or album
+add, or `no_permission` from the album add: limited permissions, a revoked key, a role changed to viewer), the photo is
+not failed and not sent with the household key: it stays pending with `last_error` `personal_key_rejected` and the
+usual backoff, the person's `immichKey.status` becomes `rejected`, and Amber gets one Signal alert per person per 12 h
+(naming the person id only).
+
+Each photo records which key uploaded its Immich asset (`immich_uploader`: `household`, or the person and a hash of
+the stored ciphertext). A retry of the album add uses that same key; if the person's key has since been removed or
+replaced, the asset id is dropped and the photo is uploaded again with the current key.
 
 ## Admin (browser or phone of an admin)
 
@@ -130,7 +142,8 @@ Non-admins get 403 `forbidden`.
   Stored as `<data>/aimor/<sha1>.<ext>` with a 480 px JPEG thumbnail. One at a time per frame, like photo uploads.
   - 400 `bad_sha1` (not 40 lower-case hex), `hash_mismatch` (the body's SHA-1 isn't `sha1`). 404 `not_listed` (not in
     the last list). 413 `too_large` (over 40 MB; this route's body cap is 41 MB). 415 `unsupported_type`.
-    422 `unreadable_image` / `too_many_pixels`. 507 `low_disk`. Nothing is kept on a failure.
+    422 `unreadable_image` / `too_many_pixels`. 507 `low_disk`, or `aimor_full` when the AiMOR originals held would
+    go over `ATHENA_MAX_AIMOR_BYTES` (default 5 GiB) all together. Nothing is kept on a failure.
 
 Frame settings object (every field optional; missing = keep the frame's own config):
 
