@@ -48,6 +48,7 @@ class Hub(
 
     /** Recent feedback, or null until a hub has answered. */
     @Volatile var feedback: List<FeedbackNews.Item>? = null; private set
+    private var feedbackHub: String? = null
 
     init {
         // So a reboot without network still has the admin's settings
@@ -126,10 +127,16 @@ class Hub(
     /** Returns what to say on screen about feedback that has moved on, or null. A failure keeps the last list. */
     fun syncFeedback(config: Config): String? = try {
         val fresh = FeedbackNews.parse(JSONObject(get(config, "${config.hubUrl}/v1/frame/feedback", "feedback")))
-        FeedbackNews.caption(feedback, fresh).also { feedback = fresh }
+        // Another hub's list is no guide to what's new on this one
+        FeedbackNews.caption(feedback.takeIf { feedbackHub == config.hubUrl }, fresh).also {
+            feedback = fresh
+            feedbackHub = config.hubUrl
+        }
     } catch (e: Exception) {
         // A hub from before this route answers 404 every time; that's not worth a log line a minute
-        if ((e as? HubHttpException)?.code != 404) log("hub feedback failed", e)
+        val code = (e as? HubHttpException)?.code
+        if (code != 404) log("hub feedback failed", e)
+        if (code == 401) feedback = null
         null
     }
 

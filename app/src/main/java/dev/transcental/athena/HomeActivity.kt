@@ -326,7 +326,8 @@ class HomeActivity : Activity() {
         incoming.bringToFront()
         slidesShown++
         // Every 5th photo also shows the stats panel at the top
-        if (slidesShown % 5 == 0 && !night && !dashboardVisible) showStats() else hideStats()
+        val noticeUp = findViewById<View>(R.id.shared).visibility == View.VISIBLE
+        if (slidesShown % 5 == 0 && !night && !dashboardVisible && !noticeUp) showStats() else hideStats()
         showPlace(place)
         raiseLayers()
         incoming.animate().alpha(1f).setDuration(1500).setListener(object : AnimatorListenerAdapter() {
@@ -662,14 +663,35 @@ class HomeActivity : Activity() {
         }
     }
 
-    /** Feedback arrived, or is being built, or shipped. Not worth lighting up a dark room or covering anything for. */
+    private var news: String? = null
+    private var newsUntil = 0L
+
+    /** Feedback arrived, or is being built, or shipped. Waits a while for the photos to be all that's showing. */
     private fun feedbackNews(message: String) {
-        if (night || findViewById<View>(R.id.shared).visibility == View.VISIBLE) return
-        showNotice(message, 10_000)
+        news = message
+        newsUntil = SystemClock.elapsedRealtime() + 15 * 60_000L
+        main.removeCallbacks(showNews)
+        showNews.run()
+    }
+
+    private val showNews = object : Runnable {
+        override fun run() {
+            val message = news ?: return
+            val now = SystemClock.elapsedRealtime()
+            val busy = night || now < wokenUntil || dashboardVisible ||
+                listOf(R.id.shared, R.id.pairing, R.id.diagnostics).any { findViewById<View>(it).visibility == View.VISIBLE }
+            if (busy && now < newsUntil) {
+                main.postDelayed(this, 5_000)
+                return
+            }
+            news = null
+            if (!busy) showNotice(message, 10_000)
+        }
     }
 
     /** A short line at the top of the screen. */
     private fun showNotice(message: String, ms: Long) {
+        hideStats()  // the same spot
         findViewById<TextView>(R.id.shared).apply {
             text = message
             animate().cancel()

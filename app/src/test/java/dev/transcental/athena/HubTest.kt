@@ -222,4 +222,25 @@ class HubTest {
         }
         assertEquals("old", f.readText())
     }
+
+    @Test fun feedbackNewsIsPerHubAndDroppedWhenTheHubRejectsTheFrame() {
+        val fake = FakeHub(body = """{"items": []}""")
+        val hub = hub(fake)
+        assertNull(hub.syncFeedback(config))
+        fake.body = """{"items": [{"id": "a", "status": "received", "note": null}]}"""
+        assertEquals("New feedback received", hub.syncFeedback(config))
+        assertNull(hub.syncFeedback(config))
+        assertEquals("$hubA/v1/frame/feedback", fake.urls.last())
+        // Another hub's items are all old news at first
+        fake.body = """{"items": [{"id": "b", "status": "building", "note": "x"}]}"""
+        assertNull(hub.syncFeedback(config.copy(hubUrl = hubB)))
+        // A hiccup or an older hub keeps the list; a rejected token drops it
+        fake.failure = HubHttpException(404)
+        assertNull(hub.syncFeedback(config.copy(hubUrl = hubB)))
+        assertEquals(1, hub.feedback?.size)
+        assertTrue(logged.isEmpty())
+        fake.failure = HubHttpException(401)
+        assertNull(hub.syncFeedback(config.copy(hubUrl = hubB)))
+        assertNull(hub.feedback)
+    }
 }
