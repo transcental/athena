@@ -47,6 +47,8 @@ class HomeActivity : Activity() {
     private val photosNet = Executors.newSingleThreadScheduledExecutor()
     private val decoder = Executors.newSingleThreadExecutor()
     private val inboxThread = Executors.newSingleThreadExecutor()
+    /** AiMOR uploads can take minutes, so they get a thread of their own rather than holding up the album. */
+    private val aimorThread = Executors.newSingleThreadScheduledExecutor()
 
     private lateinit var configFile: File
     /** The pushed config.json; [config] is this with the hub's frame settings laid over it. */
@@ -59,8 +61,10 @@ class HomeActivity : Activity() {
     private val factory = Factory()
     private lateinit var inbox: Inbox
     private lateinit var hub: Hub
-    /** Runs on the photo thread only. */
-    private val aimorSync = AimorSync()
+    /** Used on [aimorThread] only (and read by the diagnostics page). */
+    private lateinit var aimorSync: AimorSync
+    /** elapsedRealtime of the last AiMOR run; [aimorThread] only. */
+    private var lastAimor = 0L
 
     /** SHA-1s of photos already shown straight from Quick Share, so the album copy isn't pushed to the front again. */
     private val sharedShown = HashSet<String>()
@@ -91,7 +95,6 @@ class HomeActivity : Activity() {
     private var lastFactory = 0L
     private var lastSettings = 0L
     private var lastHubCalendar = 0L
-    private var lastAimor = 0L
 
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.UK)
     private val shortDate = DateTimeFormatter.ofPattern("EEE d MMM", Locale.UK)
@@ -108,6 +111,7 @@ class HomeActivity : Activity() {
         immich = Immich(filesDir)
         inbox = Inbox(filesDir, { file, sha1, from -> main.post { showShared(file, sha1, from) } }, { type, name -> main.post { codeUsed(type, name) } })
         hub = Hub(filesDir)
+        aimorSync = AimorSync(cacheFile = File(File(filesDir, "state"), "aimor-sha1.json"))
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
@@ -121,6 +125,7 @@ class HomeActivity : Activity() {
 
         net.scheduleWithFixedDelay({ safely("data tick") { dataTick() } }, 0, 20, TimeUnit.SECONDS)
         photosNet.scheduleWithFixedDelay({ safely("photo tick") { photoTick() } }, 2, 60, TimeUnit.SECONDS)
+        aimorThread.scheduleWithFixedDelay({ safely("aimor tick") { aimorTick() } }, 3, 1, TimeUnit.MINUTES)
         inboxThread.execute { inbox.run({ config }, ::clockValid) }
         startLightSensor()
         minuteTick.run()
@@ -132,6 +137,7 @@ class HomeActivity : Activity() {
         main.removeCallbacksAndMessages(null)
         net.shutdownNow()
         photosNet.shutdownNow()
+        aimorThread.shutdownNow()
         decoder.shutdownNow()
         inboxThread.shutdownNow()
         super.onDestroy()
@@ -207,20 +213,17 @@ class HomeActivity : Activity() {
         if (changed) main.post { refreshText() }
     }
 
-    private fun photoTick() {
-        if (!clockValid()) return
-        albumTick()
-        // After the album, so a slow AiMOR upload never holds up new photos
+    /** On [aimorThread], checked each minute: the AiMOR app's photos to the hub every 30 minutes. */
+    private fun aimorTick() {
         val c = config
         val now = SystemClock.elapsedRealtime()
-        if (c.hasHub && c.shareAimor && due(lastAimor, 1800, now) && aimorSync.available()) {
-            aimorSync.sync(c)
-            lastAimor = now
-        }
+        if (!clockValid() || !c.hasHub || !c.shareAimor || !due(lastAimor, 1800, now) || !aimorSync.available()) return
+        aimorSync.sync(c)
+        lastAimor = now
     }
 
-    private fun albumTick() {
-        if (!config.hasImmich) return
+    private fun photoTick() {
+        if (!clockValid() || !config.hasImmich) return
         val now = SystemClock.elapsedRealtime()
         // The album check is one small request, so new photos show up within a couple of minutes
         if (due(lastPhotos, 120, now)) {

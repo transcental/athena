@@ -154,4 +154,71 @@ class AimorSyncTest {
         assertEquals(0L, s.lastSync)
         assertEquals("list: timeout", s.lastError)
     }
+
+    @Test fun aFolderThatCantBeListedSendsNothing() {
+        val fake = FakeHub()
+        val s = AimorSync(File(tmp.root, "missing"), fake::send, clock = { 5_000L }, log = { _, _ -> })
+        s.sync(config)
+        assertTrue(fake.puts.isEmpty())
+        assertTrue(s.lastError!!.startsWith("scan: could not list"))
+        assertEquals(0L, s.lastSync)
+    }
+
+    @Test fun aPhotoThatCantBeReadSendsNothing() {
+        photo("a.jpg", "a", 2_000_000)
+        val locked = photo("b.jpg", "b", 1_000_000)
+        assertTrue(locked.setReadable(false))
+        try {
+            val fake = FakeHub()
+            val s = sync(fake)
+            s.sync(config)
+            // A list without b would make the hub forget it
+            assertTrue(fake.puts.isEmpty())
+            assertTrue(s.lastError!!.contains("could not read b.jpg"))
+        } finally {
+            locked.setReadable(true)
+        }
+    }
+
+    @Test fun hashesSurviveARestart() {
+        val cache = File(tmp.root, "state/aimor-sha1.json")
+        val folder = tmp.newFolder("aimor")
+        val f = File(folder, "a.jpg").apply { writeText("abc"); setLastModified(1_000_000) }
+        val first = AimorSync(folder, FakeHub()::send, cacheFile = cache, log = { _, _ -> })
+        assertEquals("a9993e364706816aba3e25717850c26c9cd0d89d", first.scan().single().sha1)
+        assertTrue(cache.exists())
+        assertTrue(cache.readText().contains("a9993e364706816aba3e25717850c26c9cd0d89d"))
+
+        // A new instance (the app restarted) takes the hash from the file without reading the photo
+        f.writeText("xyz"); f.setLastModified(1_000_000)
+        val second = AimorSync(folder, FakeHub()::send, cacheFile = cache, log = { _, _ -> })
+        assertEquals("a9993e364706816aba3e25717850c26c9cd0d89d", second.scan().single().sha1)
+
+        // Gone files leave the cache
+        f.delete()
+        assertEquals(emptyList<AimorSync.Item>(), second.scan())
+        assertTrue(!cache.readText().contains("a9993e364706816aba3e25717850c26c9cd0d89d"))
+    }
+
+    @Test fun aBrokenCacheIsReadAgain() {
+        val cache = File(tmp.root, "state/aimor-sha1.json").apply { parentFile!!.mkdirs(); writeText("{not json") }
+        val folder = tmp.newFolder("aimor")
+        File(folder, "a.jpg").apply { writeText("abc"); setLastModified(1_000_000) }
+        val logged = ArrayList<String>()
+        val s = AimorSync(folder, FakeHub()::send, cacheFile = cache, log = { m, _ -> logged += m })
+        assertEquals("a9993e364706816aba3e25717850c26c9cd0d89d", s.scan().single().sha1)
+        assertEquals(listOf("aimor hash cache unreadable"), logged)
+        assertTrue(JSONObject(cache.readText()).getJSONArray("items").length() == 1)
+    }
+
+    @Test fun aFullHubStopsTheRun() {
+        repeat(3) { photo("p$it.jpg", "x$it", 1_000_000L + it * 1000) }
+        val fake = FakeHub()
+        fake.fail = { HubHttpException(507, "hub aimor HTTP 507") }
+        val s = sync(fake)
+        s.sync(config)
+        assertEquals(2, fake.puts.size)
+        assertEquals(3, s.waiting)
+        assertTrue(s.lastError!!.contains("507"))
+    }
 }

@@ -11,12 +11,17 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * Sends the photos in the frame's stock AiMOR app to athena-hub, so admins can see them in the
  * web dashboard and add any of them to Immich. Each run lists the folder to the hub (which
  * forgets photos that have gone), then uploads the ones the hub asks for, newest first, a few
- * per run. Anything that fails is tried again next run.
+ * per run. Anything that fails is tried again next run. The hub forgets whatever isn't listed, so a
+ * run that can't read the whole folder sends nothing at all.
+ *
+ * SHA-1s are kept by path, size and modification time in [cacheFile], so a restart doesn't read
+ * every photo again.
  *
  * [send] does an authenticated PUT and returns the body, throwing [HubHttpException] on a non-2xx
  * answer; tests swap it (and [clock] and [log]) for fakes.
@@ -26,14 +31,17 @@ class AimorSync(
     private val send: (url: String, token: String, body: RequestBody) -> String = ::httpPut,
     private val clock: () -> Long = System::currentTimeMillis,
     private val log: (String, Throwable) -> Unit = { m, e -> Log.w(TAG, m, e) },
+    private val cacheFile: File? = null,
 ) {
     /** A photo on the frame: its file and the SHA-1 the hub knows it by. */
     data class Item(val file: File, val sha1: String)
 
     private data class Stamp(val path: String, val size: Long, val modified: Long)
 
-    /** SHA-1s by path, size and modification time, so each file is read once per app start. */
+    /** SHA-1s by path, size and modification time, so each file is read once. */
     private val hashes = HashMap<Stamp, String>()
+    /** [cacheFile] is read on the first scan, off the main thread. */
+    private var cacheLoaded = false
     /** Photos the hub turned down for good (not an image, too big): not sent again while the app runs. */
     private val refused = HashSet<String>()
 
@@ -79,7 +87,7 @@ class AimorSync(
                 log("aimor upload failed: ${item.file.name}", e)
                 error = "upload ${item.file.name}: ${describe(e)}"
                 if (e is HubHttpException && e.code in PERMANENT) refused += item.sha1
-                // The hub is down or rejected this frame: the rest would fail the same way
+                // The hub is down, full (507 low_disk or aimor_full) or rejected this frame: the rest would fail the same way
                 if (e !is HubHttpException || e.code == 401 || e.code == 507 || e.code >= 500) break
             }
         }
@@ -88,24 +96,66 @@ class AimorSync(
         lastError = error
     }
 
-    /** The folder's photos, newest first, capped at [MAX_PHOTOS], each with its SHA-1. */
+    /**
+     * The folder's photos, newest first, capped at [MAX_PHOTOS], each with its SHA-1. Throws if the
+     * folder can't be listed or a photo can't be read: a partial list would make the hub drop the rest.
+     */
     fun scan(): List<Item> {
-        val files = photoFiles(folder.listFiles()?.toList() ?: emptyList())
+        if (!cacheLoaded) {
+            loadCache()
+            cacheLoaded = true
+        }
+        val listed = folder.listFiles() ?: throw IOException("could not list ${folder.path}")
+        val files = photoFiles(listed.toList())
         val seen = HashSet<Stamp>()
-        val items = files.mapNotNull { f ->
+        var changed = false
+        val items = files.map { f ->
             val stamp = Stamp(f.path, f.length(), f.lastModified())
-            try {
-                Item(f, hashes.getOrPut(stamp) { sha1Of(f) }).also { seen += stamp }
+            seen += stamp
+            val sha1 = hashes[stamp] ?: try {
+                sha1Of(f).also { hashes[stamp] = it; changed = true }
             } catch (e: IOException) {
-                // Left out of this run's list; read again next run
-                log("aimor could not read ${f.name}", e)
-                null
+                throw IOException("could not read ${f.name}: ${e.message ?: e.javaClass.simpleName}", e)
             }
+            Item(f, sha1)
         }
         // Forget files that have gone or changed
-        hashes.keys.retainAll(seen)
+        if (hashes.keys.retainAll(seen)) changed = true
+        if (changed) saveCache()
         // The same picture saved twice is one photo to the hub
         return items.distinctBy { it.sha1 }
+    }
+
+    private fun loadCache() {
+        val file = cacheFile ?: return
+        File(file.path + ".tmp").delete()
+        if (!file.exists()) return
+        try {
+            val items = JSONObject(file.readText()).getJSONArray("items")
+            for (i in 0 until items.length()) {
+                val o = items.getJSONObject(i)
+                val sha1 = o.getString("sha1")
+                if (SHA1.matches(sha1)) hashes[Stamp(o.getString("path"), o.getLong("size"), o.getLong("modified"))] = sha1
+            }
+        } catch (e: Exception) {
+            // Only a cache: the photos are read again
+            log("aimor hash cache unreadable", e)
+            hashes.clear()
+        }
+    }
+
+    private fun saveCache() {
+        val file = cacheFile ?: return
+        val items = JSONArray()
+        for ((stamp, sha1) in hashes) {
+            items.put(JSONObject().put("path", stamp.path).put("size", stamp.size).put("modified", stamp.modified).put("sha1", sha1))
+        }
+        try {
+            file.parentFile?.mkdirs()
+            writeDurably(file, JSONObject().put("items", items).toString())
+        } catch (e: IOException) {
+            log("could not save the aimor hash cache", e)
+        }
     }
 
     companion object {
@@ -113,6 +163,9 @@ class AimorSync(
         /** Where the AiMOR app keeps its photos. */
         @Suppress("SdCardPath") const val FOLDER = "/sdcard/aimor/image"
         const val MAX_PHOTOS = 2000
+        private val SHA1 = Regex("[0-9a-f]{40}")
+        /** An upload of up to 40 MB on the frame's Wi-Fi, with the hub's thumbnail on top. */
+        private const val UPLOAD_TIMEOUT_MINUTES = 5L
         const val PER_RUN = 20
         /** The hub's upload limit. */
         const val MAX_BYTES = 40L * 1024 * 1024
@@ -159,11 +212,16 @@ class AimorSync(
 
         private fun describe(e: Exception) = e.message ?: e.javaClass.simpleName
 
+        /** Every call ends within [UPLOAD_TIMEOUT_MINUTES], so a stalled upload can't hold the AiMOR thread for ever. */
+        private val uploads by lazy {
+            Http.client.newBuilder().callTimeout(UPLOAD_TIMEOUT_MINUTES, TimeUnit.MINUTES).writeTimeout(60, TimeUnit.SECONDS).build()
+        }
+
         private fun httpPut(url: String, token: String, body: RequestBody): String {
             val request = Request.Builder().url(url).put(body)
                 .header("Authorization", "Bearer $token")
                 .header("Accept", "application/json").build()
-            Http.client.newCall(request).execute().use { r ->
+            uploads.newCall(request).execute().use { r ->
                 if (!r.isSuccessful) throw HubHttpException(r.code, "hub aimor HTTP ${r.code}")
                 return r.body.string()
             }
