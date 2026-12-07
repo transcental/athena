@@ -6,6 +6,7 @@ import { Alert } from 'react-native';
 import { Body, Button, Card, ErrorText, Field, Screen, Title } from '../../components/ui';
 import { ApiError, api, describeError } from '../../lib/api';
 import { API_HOST } from '../../lib/config';
+import { immichKeyNote } from '../../lib/immichKey';
 import { RUNNING_UPDATE } from '../../lib/otaUpdates';
 import { signOut, updateMe, useSession, type Me } from '../../lib/session';
 
@@ -115,6 +116,7 @@ export default function Settings() {
 /** Your own Immich API key, so photos you send land in your Immich account. The hub never sends the key back. */
 function ImmichKey({ me }: { me: Me }) {
   const isSet = me.immichKey?.set ?? false;
+  const status = immichKeyNote(me.immichKey);
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -147,7 +149,7 @@ function ImmichKey({ me }: { me: Me }) {
           setNote('');
           try {
             await api.removeImmichKey();
-            await updateMe({ ...me, immichKey: { available: true, set: false } });
+            await updateMe({ ...me, immichKey: { available: true, set: false, status: 'ok' } });
             setNote('Key removed.');
           } catch (e) {
             setError(describeError(e));
@@ -164,7 +166,7 @@ function ImmichKey({ me }: { me: Me }) {
         Add your own Immich API key and the photos you send go to your Immich account, and still to the household album. The
         household album has to be shared with your Immich account first.
       </Body>
-      <Body>{isSet ? 'Your key is set.' : "No key set: your photos are saved with the household's account."}</Body>
+      {status.problem ? <ErrorText>{status.text}</ErrorText> : <Body>{status.text}</Body>}
       <Field
         label={isSet ? 'Replace your Immich API key' : 'Your Immich API key'}
         value={key}

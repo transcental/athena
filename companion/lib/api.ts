@@ -98,6 +98,8 @@ const MESSAGES: Record<string, string> = {
   unauthorized: 'This phone was unpaired.',
   invalid_key: "Immich didn't accept that key. Check you copied all of it.",
   album_not_shared: "That key works, but your Immich account can't see the household album. Ask Amber to share it with you.",
+  album_not_shared_as_editor:
+    "Your Immich account can see the household album but can't add to it. Ask Amber to make you an editor of it.",
   immich_unreachable: "The server couldn't reach Immich to check the key. Try again in a bit.",
   not_configured: "The server isn't set up for personal Immich keys.",
   no_person: "This phone isn't linked to a person. Unpair and pair it again.",
