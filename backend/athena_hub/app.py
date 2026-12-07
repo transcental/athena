@@ -680,6 +680,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(502 if exc.code == "immich_unreachable" else 422, exc.code) from None
         sealed = secretbox.encrypt(settings.secrets_key, key)
         with db.closing(conn()) as c, db.transaction(c):
+            # Read again: a device revoked while Immich was checking the key must not leave one behind
+            fresh = c.execute("SELECT revoked_at FROM clients WHERE id = ?", (client["id"],)).fetchone()
+            if fresh is None or fresh["revoked_at"] is not None:
+                raise HTTPException(401, "unauthorized")
             c.execute("UPDATE people SET immich_key_enc = ? WHERE id = ?", (sealed, client["person_id"]))
             auth.immich_key_changed(c, client["person_id"])
             auth.audit(c, client["id"], "immich_key_set", str(client["person_id"]))

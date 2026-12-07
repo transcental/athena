@@ -1137,3 +1137,18 @@ def test_dashboard_hides_the_key_intro_in_remove_only_mode():
     static = Path(immich.__file__).parent / "static"
     assert '<p class="muted" id="immich-intro">Add your own' in (static / "dashboard.html").read_text()
     assert '$("immich-intro").classList.toggle("hidden", !v.canSet);' in js_function("dashboard.js", "showImmichKey")
+
+
+def test_a_device_revoked_while_its_key_is_checked_leaves_no_key(hub, web_settings, admin_session):
+    use_session(hub, admin_session)
+    answer = immich_server().handler
+
+    def revoked_meanwhile(request):
+        with db.closing(db.connect(db_path(web_settings))) as c, db.transaction(c):
+            for client in c.execute("SELECT id FROM clients WHERE person_id = 1 AND revoked_at IS NULL").fetchall():
+                auth.revoke_client(c, client["id"], client["id"], "admin_revoke")
+        return answer(request)
+
+    hub.app.state.immich_transport = httpx.MockTransport(revoked_meanwhile)
+    assert hub.put("/v1/me/immich-key", json={"key": PERSONAL_KEY}, headers=X).status_code == 401
+    assert rows(web_settings, "SELECT immich_key_enc FROM people WHERE id = 1") == [{"immich_key_enc": None}]
