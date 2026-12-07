@@ -1,5 +1,6 @@
 import { API_BASE } from './config';
 import { ApiError, parseError } from './errors';
+import type { JoinResponse, LinkResponse } from './linking';
 import { getSession, signOut, type ImmichKeyState, type Me, type Person } from './session';
 
 export { ApiError };
@@ -46,7 +47,7 @@ export async function request<T>(path: string, opts: Options = {}): Promise<T> {
 
 // ---- Typed calls (backend/API.md) ---------------------------------------------------
 
-export type PairResponse = { token: string; clientId: string; person: Person };
+export type PairResponse = { token: string; clientId: string; person: Person; isAdmin?: boolean };
 export type MyPhoto = {
   id: string;
   seq: number;
@@ -69,6 +70,11 @@ export type FeedbackItem = {
 export const api = {
   pair: (body: { code: string; deviceName: string; personName: string; platform: 'ios' | 'android'; appVersion: string }) =>
     request<PairResponse>('/v1/pair', { method: 'POST', json: body, auth: false }),
+  // Linking devices to one person: a code from one device, then a new phone uses it (link) or a paired one (join)
+  link: (body: { code: string; deviceName: string; platform: 'ios' | 'android'; appVersion: string }) =>
+    request<LinkResponse>('/v1/link', { method: 'POST', json: body, auth: false }),
+  linkCode: () => request<{ code: string; expiresInS: number }>('/v1/me/link-code', { method: 'POST' }),
+  join: (code: string) => request<JoinResponse>('/v1/me/join', { method: 'POST', json: { code } }),
   me: () => request<Me>('/v1/me'),
   updateMe: (body: { deviceName?: string; personName?: string }) => request<Me>('/v1/me', { method: 'PATCH', json: body }),
   unpair: () => request<void>('/v1/me', { method: 'DELETE' }),
@@ -104,9 +110,11 @@ const MESSAGES: Record<string, string> = {
   not_configured: "The server isn't set up for personal Immich keys.",
   no_person: "This phone isn't linked to a person. Unpair and pair it again.",
   invalid_request: "That wasn't accepted. Check it and try again.",
+  same_person: 'This phone is already linked to the device that made that code.',
 };
 
-export function describeError(e: unknown): string {
-  if (e instanceof ApiError) return MESSAGES[e.code] ?? `Something went wrong (${e.code}).`;
+/** `overrides` swaps wording for one screen, e.g. LINK_MESSAGES so a bad link code doesn't say to ask the frame. */
+export function describeError(e: unknown, overrides?: Record<string, string>): string {
+  if (e instanceof ApiError) return overrides?.[e.code] ?? MESSAGES[e.code] ?? `Something went wrong (${e.code}).`;
   return 'Something went wrong.';
 }

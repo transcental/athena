@@ -1,13 +1,25 @@
 import * as Application from 'expo-application';
 import { useFocusEffect } from 'expo-router';
-import { useCallback, useState } from 'react';
-import { Alert } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { Alert, Text } from 'react-native';
 
-import { Body, Button, Card, ErrorText, Field, Screen, Title } from '../../components/ui';
+import { Body, Button, Card, ErrorText, Field, Screen, Title, useColours } from '../../components/ui';
 import { ApiError, api, describeError } from '../../lib/api';
 import { API_HOST } from '../../lib/config';
 import { IMMICH_KEY_SCOPES, immichKeyIntro, immichKeyNote, showImmichKey, unpairMessage } from '../../lib/immichKey';
+import {
+  LINK_CODE_HELP,
+  LINK_MESSAGES,
+  displayCode,
+  formatCountdown,
+  joinConfirmMessage,
+  joinedMessage,
+  linkCodeExpiry,
+  meAfterJoin,
+  secondsLeft,
+} from '../../lib/linking';
 import { RUNNING_UPDATE } from '../../lib/otaUpdates';
+import { CODE_LENGTH, isValidCode, normaliseCode } from '../../lib/pairing';
 import { signOut, updateMe, useSession, type Me } from '../../lib/session';
 
 export default function Settings() {
@@ -100,6 +112,14 @@ export default function Settings() {
 
       {me && showImmichKey(me.immichKey) ? <ImmichKey me={me} /> : null}
 
+      <LinkDevices
+        me={me}
+        onJoined={(fresh) => {
+          setName(fresh.person?.name ?? '');
+          setSaved(false);
+        }}
+      />
+
       <Card>
         <Title>Pairing</Title>
         <Body muted>Paired with {API_HOST}.</Body>
@@ -187,6 +207,119 @@ function ImmichKey({ me }: { me: Me }) {
       {note ? <Body muted>{note}</Body> : null}
       {available ? <Button title="Save key" onPress={save} busy={busy} disabled={!key.trim()} /> : null}
       {isSet ? <Button title="Remove key" kind="danger" onPress={confirmRemove} disabled={busy} /> : null}
+    </Card>
+  );
+}
+
+/** One person on several devices: show a code for another device to use, or use one from another device. */
+function LinkDevices({ me, onJoined }: { me: Me | null; onJoined: (me: Me) => void }) {
+  const c = useColours();
+  const [shown, setShown] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [left, setLeft] = useState(0);
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState<'code' | 'join' | null>(null);
+  const [error, setError] = useState('');
+  const [note, setNote] = useState('');
+
+  // Tick the countdown while a code is on screen
+  useEffect(() => {
+    if (!shown) return;
+    const tick = () => setLeft(secondsLeft(shown.expiresAt, Date.now()));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [shown]);
+
+  async function showCode() {
+    setBusy('code');
+    setError('');
+    setNote('');
+    try {
+      const res = await api.linkCode();
+      const expiresAt = linkCodeExpiry(Date.now(), res.expiresInS);
+      // Set together so the first render doesn't show the code as already run out
+      setShown({ code: res.code, expiresAt });
+      setLeft(secondsLeft(expiresAt, Date.now()));
+    } catch (e) {
+      setError(describeError(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function join() {
+    setBusy('join');
+    setError('');
+    setNote('');
+    try {
+      const res = await api.join(code);
+      // The person, admin rights and Immich key can all change, so read them back; the join response covers the person
+      const fresh = await api.me().catch(() => meAfterJoin(me, res));
+      await updateMe(fresh);
+      onJoined(fresh);
+      setCode('');
+      setShown(null);
+      setNote(joinedMessage(res));
+    } catch (e) {
+      setError(describeError(e, LINK_MESSAGES));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function confirmJoin() {
+    Alert.alert('Join your other device?', joinConfirmMessage(me?.immichKey), [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Join', onPress: () => void join() },
+    ]);
+  }
+
+  const liveCode = shown && left > 0 ? shown.code : null;
+
+  return (
+    <Card>
+      <Title>Your other devices</Title>
+      <Body muted>Use athena on another phone or a browser as the same person, so your photos, calendars and feedback stay together.</Body>
+      {liveCode ? (
+        <>
+          <Text
+            selectable
+            accessibilityLabel={`Link code ${liveCode.split('').join(' ')}`}
+            style={{ color: c.text, fontSize: 34, fontWeight: '700', letterSpacing: 4, textAlign: 'center', fontVariant: ['tabular-nums'] }}
+          >
+            {displayCode(liveCode)}
+          </Text>
+          <Body muted style={{ textAlign: 'center' }}>
+            Works once, for {formatCountdown(left)}
+          </Body>
+          <Body muted>{LINK_CODE_HELP}</Body>
+        </>
+      ) : shown ? (
+        <Body muted>That code ran out. Get a new one when your other device is ready.</Body>
+      ) : null}
+      <Button
+        title={shown ? 'Get a new code' : 'Link another device'}
+        kind={liveCode ? 'plain' : 'primary'}
+        onPress={showCode}
+        busy={busy === 'code'}
+        disabled={busy === 'join'}
+      />
+      <Field
+        label="Join my other device"
+        value={code}
+        onChangeText={(t) => {
+          setCode(normaliseCode(t).slice(0, CODE_LENGTH));
+          setError('');
+          setNote('');
+        }}
+        autoCapitalize="characters"
+        autoCorrect={false}
+        placeholder="Code from your other device"
+        maxLength={CODE_LENGTH + 4}
+      />
+      <ErrorText>{error}</ErrorText>
+      {note ? <Body muted>{note}</Body> : null}
+      <Button title="Join" onPress={confirmJoin} busy={busy === 'join'} disabled={!isValidCode(code) || busy === 'code'} />
     </Card>
   );
 }

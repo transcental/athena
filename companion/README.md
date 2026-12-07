@@ -7,11 +7,11 @@ TypeScript, expo-router. It talks only to athena-hub ([`backend/API.md`](../back
 
 | Screen | |
 | --- | --- |
-| Pair | Scan the frame's QR (`https://<hub>/p#CODE`) or type the 8-character code, plus your name. `POST /v1/pair`; the token goes to the keychain / Keystore via expo-secure-store. |
+| Pair | Scan the frame's QR (`https://<hub>/p#CODE`) or type the 8-character code, plus your name. `POST /v1/pair`; the token goes to the keychain / Keystore via expo-secure-store. "I have a link code from my other device" takes a code from another of your devices instead (`POST /v1/link`, no name: the phone joins that person). |
 | Photos | "Send photos" from the picker, a retry queue, and your recent photos (`GET /v1/me/photos`). Long-press a photo to hide it from the frame. |
 | Calendars | Pick device calendars, each "Busy only" (default) or "Titles". The next 7 days go to `PUT /v1/me/calendar-snapshot` when the app opens, when you change something, and from a background task when the OS allows. Locations, notes and guests never leave the phone. |
 | Feedback | Text, a category and an optional screenshot (`POST /v1/feedback`), and the status of what you've sent (`GET /v1/me/feedback`). |
-| Settings | Your name and the phone's name (`PATCH /v1/me`), and unpair (`DELETE /v1/me`). The footer shows the version, build number and running update (`built-in` or the first 8 characters of its id). |
+| Settings | Your name and the phone's name (`PATCH /v1/me`), and unpair (`DELETE /v1/me`). "Link another device" shows a 10-minute link code (`POST /v1/me/link-code`); "Join my other device" takes one and moves this phone to that person (`POST /v1/me/join`), merging the old person in if this was its only device. The footer shows the version, build number and running update (`built-in` or the first 8 characters of its id). |
 | Share (Android) | The app is a share target for one or many images. |
 
 On iOS a native **share extension** (`targets/share/`) uploads shared photos by itself; the app isn't opened.
