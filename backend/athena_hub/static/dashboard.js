@@ -47,12 +47,17 @@ const MESSAGES = {
   album_not_shared_as_editor: "Your account can see the household album but can't add to it. Ask Amber to make you an editor of it.",
   immich_unreachable: "Couldn't reach Immich. Try again in a bit.",
   not_found: "That photo is gone.",
+  same_person: "That code is from one of your own devices. Enter it on the other device instead.",
+  person_changed: "This browser joined another account meanwhile. Try again.",
 };
 
-async function errorText(res) {
+// For codes made on another device rather than shown by the frame
+const LINK_MESSAGES = { invalid_code: "That link code didn't work. Codes last 10 minutes and work once: show a new one on your other device." };
+
+async function errorText(res, messages = MESSAGES) {
   try {
     const detail = (await res.json()).detail;
-    if (MESSAGES[detail]) return MESSAGES[detail];
+    if (messages[detail] || MESSAGES[detail]) return messages[detail] || MESSAGES[detail];
   } catch { /* not JSON */ }
   return `Something went wrong (${res.status}).`;
 }
@@ -77,6 +82,7 @@ function show(view) {
 function openTab(tab) {
   if (!state.me.isAdmin && ["devices", "frame", "aimor"].includes(tab)) tab = "photos";
   state.tab = tab;
+  hideLinkCode();
   for (const b of document.querySelectorAll("#tabs button")) {
     if (b.dataset.tab === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   }
@@ -93,6 +99,7 @@ function signedIn(me) {
 
 function signedOut(message) {
   state.me = null;
+  hideLinkCode();
   $("top").classList.add("hidden");
   show("welcome");
   if (message) toast(message);
@@ -149,15 +156,42 @@ async function pair(event) {
       code: $("pair-code").value, personName: $("pair-person").value.trim(), deviceName: $("pair-device").value.trim() } });
     if (!res.ok) { toast(await errorText(res), true); return; }
     toast("");
-    const body = await res.json();
-    state.me = { clientId: body.clientId, person: body.person, isAdmin: body.isAdmin, deviceName: $("pair-device").value.trim() };
+    paired(await res.json(), $("pair-device").value.trim());
     $("pair-form").reset();
-    $("passkey-unsupported").classList.toggle("hidden", passkeysWork());
-    $("passkey-save").classList.toggle("hidden", !passkeysWork());
-    show("passkey");
   } finally {
     button.disabled = false;
   }
+}
+
+// A brand-new browser joining an account set up on another device, with a link code made there
+async function linkBrowser(event) {
+  event.preventDefault();
+  const button = event.submitter || $("link-form").querySelector("button[type=submit]");
+  button.disabled = true;
+  toast("Checking…");
+  try {
+    const res = await api("/v1/web/link", { method: "POST", json: { code: $("link-code-input").value, deviceName: $("link-device").value.trim() } });
+    if (!res.ok) { toast(await errorText(res, LINK_MESSAGES), true); return; }
+    toast("");
+    paired(await res.json(), $("link-device").value.trim());
+    $("link-form").reset();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// After pairing or linking: the session cookie is set, and a passkey is next
+function paired(body, deviceName) {
+  state.me = { clientId: body.clientId, person: body.person, isAdmin: body.isAdmin, deviceName };
+  $("passkey-unsupported").classList.toggle("hidden", passkeysWork());
+  $("passkey-save").classList.toggle("hidden", !passkeysWork());
+  show("passkey");
+}
+
+function useLinkCode(yes) {
+  $("pair-form").classList.toggle("hidden", yes);
+  $("link-form").classList.toggle("hidden", !yes);
+  $(yes ? "link-code-input" : "pair-code").focus();
 }
 
 async function registerPasskey() {
@@ -463,6 +497,71 @@ function showAccount() {
   showImmichKey(state.me.immichKey);
 }
 
+// ---- Linking devices --------------------------------------------------------------------
+
+// "ABCD2345" → "ABCD 2345", easier to read out. The hub ignores the space.
+function spacedCode(code) {
+  return code.length === 8 ? `${code.slice(0, 4)} ${code.slice(4)}` : code;
+}
+
+// Seconds left → "9:05"
+function countdown(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+let linkTimer;
+function hideLinkCode() {
+  clearInterval(linkTimer);
+  $("link-shown").classList.add("hidden");
+  $("link-code").textContent = "";
+  $("link-show").textContent = "Show a link code";
+}
+
+async function showLinkCode() {
+  const button = $("link-show");
+  button.disabled = true;
+  try {
+    const res = await api("/v1/me/link-code", { method: "POST" });
+    if (!res.ok) { toast(await errorText(res), true); return; }
+    const { code, expiresInS } = await res.json();
+    hideLinkCode();
+    const ends = Date.now() + expiresInS * 1000;
+    $("link-code").textContent = spacedCode(code);
+    $("link-shown").classList.remove("hidden");
+    // A new code voids this one, so the button says so
+    button.textContent = "Show a new code";
+    const tick = () => {
+      const left = (ends - Date.now()) / 1000;
+      if (left <= 0) { hideLinkCode(); toast("That link code ran out. Show a new one when you're ready."); return; }
+      $("link-countdown").textContent = `Works once, for ${countdown(left)} more.`;
+    };
+    tick();
+    linkTimer = setInterval(tick, 1000);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function joinOtherDevice(event) {
+  event.preventDefault();
+  if (!confirm("Join the account on your other device? This browser becomes part of it, and its passkey keeps working. "
+               + "If it's your only device here, the photos and feedback you sent move across too. This can't be undone.")) return;
+  const button = $("join-form").querySelector("button[type=submit]");
+  button.disabled = true;
+  try {
+    const res = await api("/v1/me/join", { method: "POST", json: { code: $("join-code").value } });
+    if (!res.ok) { toast(await errorText(res, LINK_MESSAGES), true); return; }
+    const { person } = await res.json();
+    $("join-form").reset();
+    toast(person && person.name ? `Joined. This browser is now ${person.name}'s.` : "Joined.");
+    // Everything shown (name, admin tabs, photos) belongs to the other person now
+    await boot();
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // What to show for GET /v1/me's immichKey. The key itself never comes back. A saved key can always be removed, even
 // when the hub can't take new ones.
 function immichKeyView(key) {
@@ -567,6 +666,11 @@ function arrivedWithCode() {
 }
 
 $("pair-form").addEventListener("submit", pair);
+$("link-form").addEventListener("submit", linkBrowser);
+$("use-link-code").addEventListener("click", () => useLinkCode(true));
+$("use-frame-code").addEventListener("click", () => useLinkCode(false));
+$("link-show").addEventListener("click", showLinkCode);
+$("join-form").addEventListener("submit", joinOtherDevice);
 $("login").addEventListener("click", login);
 $("passkey-save").addEventListener("click", async () => { if (await registerPasskey()) boot(); });
 $("passkey-skip").addEventListener("click", boot);

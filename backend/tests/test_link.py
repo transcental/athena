@@ -2,6 +2,8 @@
 person away), and the CLI merge. Person 1 is Amber, the admin, with one browser (see test_web.admin_session)."""
 import json
 import logging
+import shutil
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -9,10 +11,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from athena_hub import admin, auth, db
-from athena_hub.app import create_app
+from athena_hub.app import STATIC, create_app
 from conftest import bearer, jpeg_bytes, pair_phone
-from test_web import (X, SoftAuthenticator, admin_session, b64, db_path, frame, hub, login, other_address,  # noqa: F401 (fixtures)
-                      pair_browser, register_passkey, session_of, use_session, web_settings)
+from test_web import (X, SoftAuthenticator, admin_session, b64, db_path, frame, hub, js_function, login,  # noqa: F401 (fixtures)
+                      other_address, pair_browser, register_passkey, session_of, use_session, web_settings)
 
 
 def make_code(c, headers: dict) -> str:
@@ -396,3 +398,24 @@ def test_existing_passkeys_get_their_persons_user_handle(tmp_path, monkeypatch):
 def test_cookie_requests_need_the_csrf_header(hub, admin_session, path):
     use_session(hub, admin_session)
     assert hub.post(path, json={"code": "ZZZZZZZZ"}).json() == {"detail": "csrf"}
+
+
+# ---- Dashboard ----------------------------------------------------------------------
+
+def test_dashboard_links_and_joins():
+    page = (STATIC / "dashboard.html").read_text()
+    for id_ in ("link-form", "use-link-code", "link-show", "link-code", "join-form", "join-code"):
+        assert f'id="{id_}"' in page, id_
+    script = (STATIC / "dashboard.js").read_text()
+    for call in ('"/v1/web/link"', '"/v1/me/link-code"', '"/v1/me/join"'):
+        assert call in script, call
+
+
+def test_dashboard_link_code_helpers():
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+    script = js_function("dashboard.js", "spacedCode") + js_function("dashboard.js", "countdown") + """
+console.log(JSON.stringify([spacedCode("ABCD2345"), spacedCode("ABC"), countdown(600), countdown(545.2), countdown(9), countdown(-3)]));"""
+    r = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == ["ABCD 2345", "ABC", "10:00", "9:06", "0:09", "0:00"]

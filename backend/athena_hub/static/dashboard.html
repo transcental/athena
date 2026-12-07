@@ -49,6 +49,20 @@
         </label>
         <button type="submit">Join the household</button>
         <a id="send-instead" class="button secondary hidden" href="/p">Just send photos instead</a>
+        <button type="button" id="use-link-code" class="secondary">I have a link code</button>
+      </form>
+      <form class="card hidden" id="link-form" autocomplete="off">
+        <h2>Link this browser</h2>
+        <p class="muted">Already using athena on another device? Make a link code there (in the app: Settings → Link another device;
+          in a browser: You → Link another device) and enter it here. This browser becomes part of your account.</p>
+        <label>Link code
+          <input id="link-code-input" class="code" type="text" maxlength="9" required autocapitalize="characters" spellcheck="false" placeholder=" ">
+        </label>
+        <label>Name for this browser
+          <input id="link-device" type="text" maxlength="60" required placeholder="Laptop">
+        </label>
+        <button type="submit">Link this browser</button>
+        <button type="button" id="use-frame-code" class="secondary">I have a code from the frame</button>
       </form>
     </div>
   </section>
@@ -174,6 +188,26 @@
       <p class="muted">Add a passkey to log in on this device, or on one your passwords don't sync to.</p>
       <button type="button" id="account-passkey" class="secondary">Add a passkey</button>
     </div>
+    <div class="card" id="link-card">
+      <h2>Link another device</h2>
+      <p class="muted">On your other device: in the athena app, open Settings → Join my other device (or, on a phone that isn't
+        set up yet, "I have a link code from my other device"); on a new browser, choose "I have a link code". It then shares
+        your photos, feedback and Immich key.</p>
+      <div id="link-shown" class="hidden">
+        <p class="link-code" id="link-code" aria-live="polite"></p>
+        <p class="muted center" id="link-countdown"></p>
+      </div>
+      <button type="button" id="link-show" class="secondary">Show a link code</button>
+    </div>
+    <form class="card" id="join-form" autocomplete="off">
+      <h2>Already set up on another device? Join it</h2>
+      <p class="muted">Show a link code on your other device and enter it here. This browser then becomes part of that account.
+        If this browser is your only device here, what you've sent from it moves across too.</p>
+      <label>Link code
+        <input id="join-code" class="code" type="text" maxlength="9" required autocapitalize="characters" spellcheck="false" placeholder=" ">
+      </label>
+      <button type="submit">Join</button>
+    </form>
     <form class="card hidden" id="immich-form" autocomplete="off">
       <h2>Immich</h2>
       <p class="muted" id="immich-intro">Add your own Immich API key and the photos you send go to your Immich account, and still to the
