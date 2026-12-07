@@ -30,6 +30,8 @@ class AimorSync(
     val folder: File = File(FOLDER),
     private val send: (url: String, token: String, body: RequestBody) -> String = ::httpPut,
     private val clock: () -> Long = System::currentTimeMillis,
+    /** Monotonic milliseconds, for the run's time budget. */
+    private val elapsed: () -> Long = { System.nanoTime() / 1_000_000 },
     private val log: (String, Throwable) -> Unit = { m, e -> Log.w(TAG, m, e) },
     private val cacheFile: File? = null,
 ) {
@@ -57,8 +59,9 @@ class AimorSync(
     fun available() = folder.isDirectory
 
     /**
-     * One run: list, then upload up to [PER_RUN] missing photos one at a time. Returns true when a full batch went up
-     * cleanly and more are still waiting, so the caller can run again soon instead of in half an hour.
+     * One run: list, then upload the missing photos one at a time for up to [RUN_BUDGET_MS]. Returns true when the
+     * budget ran out with more still waiting (and nothing failed), so the caller can run again soon instead of in half
+     * an hour.
      */
     fun sync(config: Config): Boolean {
         val items = try {
@@ -81,8 +84,9 @@ class AimorSync(
         val wanted = missing.mapNotNull { bySha1[it] }.filter { it.sha1 !in refused }
         var error: String? = null
         var sent = 0
-        for (item in wanted.take(PER_RUN)) {
-            if (Thread.currentThread().isInterrupted) break
+        val started = elapsed()
+        for (item in wanted) {
+            if (Thread.currentThread().isInterrupted || elapsed() - started >= RUN_BUDGET_MS) break
             try {
                 send("${config.hubUrl}/v1/frame/aimor/${item.sha1}", config.hubToken, item.file.asRequestBody(mediaType(item.file)))
                 sent++
@@ -170,10 +174,14 @@ class AimorSync(
         private val SHA1 = Regex("[0-9a-f]{40}")
         /** An upload of up to 40 MB on the frame's Wi-Fi, with the hub's thumbnail on top. */
         private const val UPLOAD_TIMEOUT_MINUTES = 5L
-        const val PER_RUN = 20
+        /**
+         * Uploads go back to back (the hub takes one at a time per frame anyway), so a backlog such as a frame that just
+         * started sharing goes up as fast as the Wi-Fi allows; the budget only keeps one run from holding the thread for
+         * ever. A run that hits it with photos left runs again a minute later.
+         */
+        const val RUN_BUDGET_MS = 10 * 60_000L
 
-        /** A backlog (say, a frame that just started sharing) goes up a batch a minute, not a batch every 30 minutes. */
-        fun moreSoon(sent: Int, waiting: Int, error: String?): Boolean = error == null && sent == PER_RUN && waiting > 0
+        fun moreSoon(sent: Int, waiting: Int, error: String?): Boolean = error == null && sent > 0 && waiting > 0
         /** The hub's upload limit. */
         const val MAX_BYTES = 40L * 1024 * 1024
         /** Answers that mean the hub will never take this photo. */

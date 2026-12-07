@@ -110,13 +110,25 @@ class AimorSyncTest {
         assertNull(s.lastError)
     }
 
-    @Test fun atMostTwentyUploadsPerRun() {
-        repeat(25) { photo("p$it.jpg", "x$it", 1_000_000L + it * 1000) }
+    @Test fun aBacklogGoesUpInOneRun() {
+        repeat(260) { photo("p$it.jpg", "x$it", 1_000_000L + it * 1000) }
         val fake = FakeHub()
         val s = sync(fake)
-        s.sync(config)
-        assertEquals(1 + AimorSync.PER_RUN, fake.puts.size)
-        assertEquals(5, s.waiting)
+        assertFalse(s.sync(config))
+        assertEquals(1 + 260, fake.puts.size)
+        assertEquals(0, s.waiting)
+    }
+
+    @Test fun aRunStopsAtItsTimeBudgetAndAsksToRunAgainSoon() {
+        repeat(25) { photo("p$it.jpg", "x$it", 1_000_000L + it * 1000) }
+        val fake = FakeHub()
+        var now = 0L
+        // Each upload takes a minute here: ten fit in the budget
+        val s = AimorSync(folder = tmp.root, send = { url, token, body -> now += 60_000; fake.send(url, token, body) },
+            clock = { 5_000L }, elapsed = { now }, log = { _, _ -> })
+        assertTrue(s.sync(config))
+        assertEquals(10, s.uploaded)
+        assertEquals(15, s.waiting)
     }
 
     @Test fun failuresAreRetriedNextRunAndRefusalsAreNot() {
@@ -224,9 +236,9 @@ class AimorSyncTest {
     }
 
     @Test fun aBacklogGoesUpABatchAMinute() {
-        assertTrue(AimorSync.moreSoon(AimorSync.PER_RUN, 240, null))
-        assertFalse(AimorSync.moreSoon(AimorSync.PER_RUN, 0, null))          // all done
-        assertFalse(AimorSync.moreSoon(AimorSync.PER_RUN - 1, 5, null))      // a short batch: something got in the way
-        assertFalse(AimorSync.moreSoon(AimorSync.PER_RUN, 240, "upload x: HTTP 507"))
+        assertTrue(AimorSync.moreSoon(120, 140, null))
+        assertFalse(AimorSync.moreSoon(260, 0, null))                // all done
+        assertFalse(AimorSync.moreSoon(0, 260, null))                // nothing went up: wait the usual half hour
+        assertFalse(AimorSync.moreSoon(120, 140, "upload x: HTTP 507"))
     }
 }
