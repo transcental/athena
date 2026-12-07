@@ -19,6 +19,11 @@ BACKOFF = [5, 15, 60, 300, 900]
 MAX_ATTEMPTS = 20
 # A photo whose sender's own key can't be read waits this long between looks. It never counts as an attempt.
 KEY_WAIT = timedelta(minutes=15)
+# A photo refused this often, while its sender's key worked for other photos in between, is itself the problem
+MAX_KEY_REFUSALS = 3
+# Alerts about waiting photos, while it lasts
+ALERT_EVERY = timedelta(hours=12)
+ALERT_RETRY = timedelta(minutes=15)
 # A refused key is checked again this often, in case the refusal was a passing one
 KEY_RECHECK = timedelta(hours=6)
 # SQL (photos p LEFT JOIN people pe): waiting on someone's own key, not on Immich
@@ -97,12 +102,13 @@ def can_add(user_id, album: dict) -> bool:
 
 
 async def worker(settings, db_path: Path, stop: asyncio.Event) -> None:
-    last_alert = None
+    last_alert = last_key_alert = None
     while not stop.is_set():
         try:
             if settings.immich_enabled:
                 await upload_pending(settings, db_path, stop=stop)
             last_alert = await maybe_alert(settings, db_path, last_alert)
+            last_key_alert = await maybe_key_alert(settings, db_path, last_key_alert)
             cleanup(settings, db_path)
         except sqlite3.OperationalError as exc:
             # "database is locked", "disk I/O error" and the like: the message says which, and holds nothing secret
@@ -171,7 +177,7 @@ async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.
             except Exception as exc:
                 if isinstance(exc, (PersonalKeyRejected, PersonalKeyUnreadable)):
                     # Nothing wrong with the photo: it waits for the key, and this doesn't count towards giving up on it
-                    await key_failed(settings, db_path, row, exc)
+                    key_failed(db_path, row, exc)
                     continue
                 attempts = row["attempts"] + 1
                 status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -180,35 +186,50 @@ async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.
                 refused = isinstance(exc, (Permanent, FileNotFoundError)) or (status and 400 <= status < 500 and status not in (408, 429))
                 permanent = refused or attempts >= MAX_ATTEMPTS
                 with db.closing(db.connect(db_path)) as conn:
-                    conn.execute("UPDATE photos SET attempts=?, next_attempt_at=?, lease_until=NULL, last_error=?, immich_status=? WHERE id=?",
+                    conn.execute("UPDATE photos SET attempts=?, next_attempt_at=?, lease_until=NULL, last_error=?, immich_status=?, failed_at=? WHERE id=?",
                                  (attempts, iso(now() + timedelta(seconds=BACKOFF[min(attempts, len(BACKOFF)) - 1])), str(code)[:40],
-                                  "failed" if permanent else "pending", row["id"]))
+                                  "failed" if permanent else "pending", iso(now()) if permanent else None, row["id"]))
                 log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": str(code)[:40], "permanent": bool(permanent)}))
                 # One person's account refusing a photo says nothing about anyone else's; anything else may be Immich itself
                 if not (row["immich_key_enc"] and refused):
                     return
 
 
-async def key_failed(settings, db_path: Path, row, exc: Exception) -> None:
+def key_failed(db_path: Path, row, exc: Exception) -> None:
+    """The sender's own key was refused or can't be read. Their photos wait, unless it is this one photo's fault."""
     rejected = isinstance(exc, PersonalKeyRejected)
     code = "personal_key_rejected" if rejected else "personal_key_unreadable"
-    with db.closing(db.connect(db_path)) as conn:
+    failed = False
+    t = iso(now())
+    with db.closing(db.connect(db_path)) as conn, db.transaction(conn):
         conn.execute("UPDATE photos SET next_attempt_at=?, lease_until=NULL, last_error=? WHERE id=?",
                      (iso(now() + KEY_WAIT), code, row["id"]))
         if rejected:
             # The album add may have failed because the asset was deleted since, so the next try starts from the upload
             conn.execute("UPDATE photos SET immich_asset_id=NULL, immich_uploader=NULL WHERE id=?", (row["id"],))
-    log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": code, "permanent": False}))
-    if rejected:
-        await key_rejected(settings, db_path, row)
+            # A key saved or removed while this was in flight starts afresh
+            if conn.execute("SELECT 1 FROM people WHERE id = ? AND immich_key_enc = ?", (row["person_id"], row["immich_key_enc"])).fetchone():
+                # It only counts against the photo again if the same key got another photo through in between. Passing
+                # check_key isn't enough: a key without upload permission passes every time.
+                counts = row["key_refused_at"] is None or conn.execute(
+                    "SELECT 1 FROM photos WHERE immich_uploader = ? AND immich_status = 'uploaded' AND uploaded_at > ? LIMIT 1",
+                    (uploader_of(row), row["key_refused_at"])).fetchone() is not None
+                refusals = row["key_refusals"] + counts
+                failed = counts and refusals >= MAX_KEY_REFUSALS
+                conn.execute("UPDATE photos SET key_refusals=?, key_refused_at=?, immich_status=?, failed_at=? WHERE id=?",
+                             (refusals, t, "failed" if failed else "pending", t if failed else None, row["id"]))
+                if not failed:
+                    conn.execute("UPDATE people SET immich_key_status = 'rejected', immich_key_checked_at = ? WHERE id = ?",
+                                 (t, row["person_id"]))
+    log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": code, "permanent": failed}))
 
 
 def key_changed(conn, person_id) -> None:
     """A person set a new key or removed theirs: forget that the old one was refused, and retry their photos that were
     waiting on it or failed because of it."""
-    conn.execute("UPDATE people SET immich_key_status = NULL, immich_key_alerted_at = NULL, immich_key_checked_at = NULL"
-                 " WHERE id = ?", (person_id,))
-    conn.execute("UPDATE photos SET immich_status = 'pending', next_attempt_at = NULL, attempts = 0, last_error = NULL"
+    conn.execute("UPDATE people SET immich_key_status = NULL, immich_key_checked_at = NULL WHERE id = ?", (person_id,))
+    conn.execute("UPDATE photos SET key_refusals = 0, key_refused_at = NULL WHERE person_id = ?", (person_id,))
+    conn.execute("UPDATE photos SET immich_status = 'pending', next_attempt_at = NULL, attempts = 0, last_error = NULL, failed_at = NULL"
                  " WHERE person_id = ? AND original_path IS NOT NULL AND ("
                  " (immich_status IN ('pending', 'failed') AND last_error IN ('personal_key_rejected', 'personal_key_unreadable'))"
                  " OR (immich_status = 'failed' AND last_error IN ('401', '403', 'NoPermission')))", (person_id,))
@@ -228,32 +249,10 @@ async def recheck_keys(settings, db_path: Path, transport=None) -> None:
             log.info(json.dumps({"event": "immich_key_recheck", "person": person["id"], "error": getattr(exc, "code", type(exc).__name__)}))
             continue
         with db.closing(db.connect(db_path)) as conn, db.transaction(conn):
-            # immich_key_alerted_at stays, so a key that passes the check but can't upload doesn't alert every time
             if conn.execute("UPDATE people SET immich_key_status = NULL WHERE id = ? AND immich_key_enc = ?",
                             (person["id"], person["immich_key_enc"])).rowcount:
-                conn.execute("UPDATE photos SET next_attempt_at = NULL WHERE person_id = ? AND immich_status = 'pending'"
-                             " AND last_error = 'personal_key_rejected'", (person["id"],))
-
-
-async def key_rejected(settings, db_path: Path, row) -> None:
-    """Marks the person's key as turned away (only if it is still the key that was used) and tells Amber, at most
-    once per person per 12 hours. The alert names the person by id only."""
-    with db.closing(db.connect(db_path)) as conn, db.transaction(conn):
-        person = conn.execute("SELECT immich_key_alerted_at FROM people WHERE id = ? AND immich_key_enc = ?",
-                              (row["person_id"], row["immich_key_enc"])).fetchone()
-        if person is None:
-            return
-        conn.execute("UPDATE people SET immich_key_status = 'rejected', immich_key_checked_at = ? WHERE id = ?",
-                     (iso(now()), row["person_id"]))
-        last = person["immich_key_alerted_at"]
-        if last and now() - datetime.fromisoformat(last) < timedelta(hours=12):
-            return
-        conn.execute("UPDATE people SET immich_key_alerted_at = ? WHERE id = ?", (iso(now()), row["person_id"]))
-    try:
-        await alert(settings, "athena: a personal Immich key stopped working",
-                    f"Immich refused person {row['person_id']}'s own key. Their photos wait until they set a new key or remove it.")
-    except Exception as exc:
-        log.warning("key alert failed: %s", type(exc).__name__)
+                conn.execute("UPDATE photos SET next_attempt_at = NULL, attempts = 0 WHERE person_id = ? AND immich_status = 'pending'",
+                             (person["id"],))
 
 
 async def send(client, settings, db_path: Path, row, asset_id: str | None, uploader: str) -> str:
@@ -309,18 +308,32 @@ async def add_to_album(client, settings, asset_id: str) -> None:
 
 async def maybe_alert(settings, db_path: Path, last_alert):
     with db.closing(db.connect(db_path)) as conn:
-        # Not photos waiting on someone's own key: Immich is fine, and a refused key has its own alert
+        # Not photos waiting on someone's own key: Immich is fine, and maybe_key_alert covers those
         oldest = conn.execute(OLDEST_PENDING).fetchone()[0]
     if not oldest or (now() - datetime.fromisoformat(oldest)) < timedelta(hours=1):
         return last_alert
-    if last_alert and now() - last_alert < timedelta(hours=12):
+    if last_alert and now() - last_alert < ALERT_EVERY:
         return last_alert
     await alert(settings, "athena: photos not reaching Immich", "Photos have been waiting over an hour to upload to the album.")
     return now()
 
 
+async def maybe_key_alert(settings, db_path: Path, last_alert):
+    """While photos wait on someone's own key, says so every 12 hours. A send that failed is tried again sooner."""
+    if last_alert and now() - last_alert < ALERT_EVERY:
+        return last_alert
+    with db.closing(db.connect(db_path)) as conn:
+        waiting = conn.execute("SELECT 1 FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
+                               f" WHERE p.immich_status = 'pending' AND {WAITING_ON_KEY} LIMIT 1").fetchone()
+    if not waiting:
+        return last_alert
+    sent = await alert(settings, "athena: photos waiting on a personal Immich key",
+                       "Someone's own Immich key stopped working. Their photos wait until they set a new key or remove it.")
+    return now() if sent else now() - ALERT_EVERY + ALERT_RETRY
+
+
 def cleanup(settings, db_path: Path) -> None:
-    """Retention: originals 24 h after upload (7 days if the upload failed for good), display copies beyond
+    """Retention: originals 24 h after upload (7 days after an upload fails for good), display copies beyond
     the newest 50, feedback 30 days after it was handled, calendars from phones that stopped syncing a week ago,
     and dead browser sessions and passkey challenges."""
     tmp = Path(settings.data_dir) / "tmp"
@@ -330,7 +343,7 @@ def cleanup(settings, db_path: Path) -> None:
                 f.unlink(missing_ok=True)
     with db.closing(db.connect(db_path)) as conn:
         for row in conn.execute("SELECT id, original_path FROM photos WHERE immich_status='failed' AND original_path IS NOT NULL"
-                                " AND received_at < ?", (iso(now() - timedelta(days=7)),)).fetchall():
+                                " AND coalesce(failed_at, received_at) < ?", (iso(now() - timedelta(days=7)),)).fetchall():
             Path(row["original_path"]).unlink(missing_ok=True)
             conn.execute("UPDATE photos SET original_path=NULL WHERE id=?", (row["id"],))
         for row in conn.execute("SELECT id, screenshot_path FROM feedback WHERE acked_at < ? AND (text IS NOT NULL OR screenshot_path IS NOT NULL)",

@@ -179,10 +179,12 @@
       <p class="muted">Add your own Immich API key and the photos you send go to your Immich account, and still to the
         household album. The household album must be shared with your account first.</p>
       <p class="muted" id="immich-state"></p>
-      <label>Your Immich API key
-        <input id="immich-key" type="password" maxlength="200" required autocomplete="off" spellcheck="false" placeholder=" ">
-      </label>
-      <button type="submit">Save key</button>
+      <div id="immich-set">
+        <label>Your Immich API key
+          <input id="immich-key" type="password" maxlength="200" required autocomplete="off" spellcheck="false" placeholder=" ">
+        </label>
+        <button type="submit">Save key</button>
+      </div>
       <button type="button" id="immich-remove" class="danger hidden">Remove key</button>
     </form>
     <button type="button" id="account-logout" class="secondary">Log out</button>

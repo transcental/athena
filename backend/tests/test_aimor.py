@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import logging
+import shutil
+import subprocess
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -14,12 +16,14 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from athena_hub import auth, db, immich
+from athena_hub import auth, db, immich, notify
 from athena_hub.app import create_app
 from athena_hub.config import Settings
 from conftest import bearer, jpeg_bytes, make_token, pair_phone, photos_in
 # Fixtures from the dashboard tests; they pick up this module's web_settings
-from test_web import LOCAL, X, admin_session, db_path, frame, hub, use_session  # noqa: F401
+from test_web import LOCAL, X, admin_session, db_path, frame, hub, js_function, use_session  # noqa: F401
+
+real_worker = immich.worker
 
 SECRETS_KEY = Fernet.generate_key().decode()
 PERSONAL_KEY = "personal-immich-key-0123456789abcdef"
@@ -442,12 +446,7 @@ def immich_photos(handler_log, assets=201, album=200, album_error=None):
 
 
 @pytest.mark.parametrize("assets, album_error", [(401, None), (403, None), (201, "no_permission")])
-def test_a_refused_personal_key_keeps_photos_waiting(hub, frame, web_settings, admin_session, monkeypatch, assets, album_error):
-    alerts = []
-
-    async def fake_alert(settings, title, message):
-        alerts.append(f"{title}\n{message}")
-    monkeypatch.setattr(immich, "alert", fake_alert)
+def test_a_refused_personal_key_keeps_photos_waiting(hub, frame, web_settings, admin_session, assets, album_error):
     use_session(hub, admin_session)
     set_key(hub)
     photo = hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=X).json()["id"]
@@ -458,10 +457,6 @@ def test_a_refused_personal_key_keeps_photos_waiting(hub, frame, web_settings, a
     row = rows(web_settings, "SELECT immich_status, last_error, attempts FROM photos")[0]
     assert row == {"immich_status": "pending", "last_error": "personal_key_rejected", "attempts": 0}
     assert hub.get("/v1/me").json()["immichKey"] == key_state(True, "rejected")
-    # One alert in 12 hours, naming the person by id and never the key
-    assert alerts == ["athena: a personal Immich key stopped working\nImmich refused person 1's own key."
-                      " Their photos wait until they set a new key or remove it."]
-
     # A new key clears it, and the waiting photo goes straight away with it
     set_key(hub, "replacement-key-0123456789")
     assert hub.get("/v1/me").json()["immichKey"] == key_state(True)
@@ -473,8 +468,7 @@ def test_a_refused_personal_key_keeps_photos_waiting(hub, frame, web_settings, a
     assert rows(web_settings, "SELECT id, immich_status FROM photos") == [{"id": photo, "immich_status": "uploaded"}]
 
 
-def test_removing_a_refused_key_sends_with_the_household_key(hub, frame, web_settings, admin_session, monkeypatch):
-    monkeypatch.setattr(immich, "alert", lambda *a: asyncio.sleep(0))
+def test_removing_a_refused_key_sends_with_the_household_key(hub, frame, web_settings, admin_session):
     use_session(hub, admin_session)
     set_key(hub)
     hub.post("/v1/photos", content=jpeg_bytes((800, 600)), headers=X)
@@ -575,7 +569,8 @@ def alerts(monkeypatch):
     sent = []
 
     async def fake_alert(settings, title, message):
-        sent.append(title)
+        sent.append(f"{title}\n{message}")
+        return True
     monkeypatch.setattr(immich, "alert", fake_alert)
     return sent
 
@@ -605,7 +600,7 @@ def by_key(personal=None, log=None):
 
 
 @pytest.mark.parametrize("cause", ["rejected", "unreadable"])
-def test_key_trouble_never_counts_towards_giving_up(hub, web_settings, admin_session, alerts, cause):
+def test_key_trouble_never_counts_towards_giving_up(hub, web_settings, admin_session, cause):
     use_session(hub, admin_session)
     set_key(hub)
     photo(hub, X)
@@ -645,24 +640,24 @@ def test_changing_the_key_recovers_photos_it_failed(hub, frame, web_settings, ad
                    ids["415"]: ("failed", 20), ids["gone"]: ("failed", 20), theirs: ("failed", 20)}
 
 
-def test_a_400_from_the_album_means_lost_access(hub, web_settings, admin_session, alerts):
+def test_a_400_from_the_album_means_lost_access(hub, web_settings, admin_session):
     use_session(hub, admin_session)
     set_key(hub)
     photo(hub, X)
     run_worker(web_settings, immich_photos([], album=400))
     row = rows(web_settings, "SELECT * FROM photos")[0]
     assert (row["immich_status"], row["last_error"], row["attempts"]) == ("pending", "personal_key_rejected", 0)
-    assert hub.get("/v1/me").json()["immichKey"]["status"] == "rejected" and len(alerts) == 1
+    assert hub.get("/v1/me").json()["immichKey"]["status"] == "rejected"
 
 
-def test_a_400_from_the_upload_is_the_photos_fault(hub, web_settings, admin_session, alerts):
+def test_a_400_from_the_upload_is_the_photos_fault(hub, web_settings, admin_session):
     use_session(hub, admin_session)
     set_key(hub)
     photo(hub, X)
     run_worker(web_settings, immich_photos([], assets=400))
     row = rows(web_settings, "SELECT * FROM photos")[0]
     assert (row["immich_status"], row["last_error"]) == ("failed", "400")
-    assert hub.get("/v1/me").json()["immichKey"]["status"] == "ok" and alerts == []
+    assert hub.get("/v1/me").json()["immichKey"]["status"] == "ok"
 
 
 def test_a_400_from_the_album_with_the_household_key_is_permanent(hub, frame, web_settings):
@@ -673,7 +668,7 @@ def test_a_400_from_the_album_with_the_household_key_is_permanent(hub, frame, we
 
 
 @pytest.mark.parametrize("answer, mine_after, tries", [(403, "pending", 1), (415, "failed", 3)])
-def test_one_persons_key_does_not_hold_up_the_others(hub, frame, web_settings, admin_session, alerts, answer, mine_after, tries):
+def test_one_persons_key_does_not_hold_up_the_others(hub, frame, web_settings, admin_session, answer, mine_after, tries):
     sam = pair_phone(hub, frame, person="Sam")
     use_session(hub, admin_session)
     set_key(hub)
@@ -720,7 +715,7 @@ def rejected_hours_ago(settings, hours):
     execute(settings, "UPDATE people SET immich_key_checked_at = ? WHERE id = 1", auth.iso(auth.now() - timedelta(hours=hours)))
 
 
-def test_a_refused_key_is_checked_again_after_six_hours(hub, web_settings, admin_session, alerts):
+def test_a_refused_key_is_checked_again_after_six_hours(hub, web_settings, admin_session):
     use_session(hub, admin_session)
     set_key(hub)
     ids = [photo(hub, X) for _ in range(2)]
@@ -746,7 +741,7 @@ def test_a_refused_key_is_checked_again_after_six_hours(hub, web_settings, admin
     assert rows(web_settings, "SELECT id FROM photos WHERE immich_status = 'uploaded' ORDER BY seq") == [{"id": i} for i in ids]
 
 
-def test_one_bad_photo_does_not_block_its_sender_after_a_recheck(hub, web_settings, admin_session, alerts):
+def test_one_bad_photo_does_not_block_its_sender_after_a_recheck(hub, web_settings, admin_session):
     """Say a proxy answers 403 to just one photo: after the recheck the others go first."""
     use_session(hub, admin_session)
     set_key(hub)
@@ -766,7 +761,6 @@ def test_one_bad_photo_does_not_block_its_sender_after_a_recheck(hub, web_settin
         return fine(request)
     run_worker(web_settings, handler)
     assert {r["id"]: r["immich_status"] for r in rows(web_settings, "SELECT * FROM photos")} == {bad: "pending", good: "uploaded"}
-    assert len(alerts) == 1  # refused again, but within 12 hours
 
 
 @pytest.mark.parametrize("cause", ["rejected", "unreadable"])
@@ -787,3 +781,209 @@ def test_photos_waiting_on_a_key_raise_no_generic_alarm(hub, frame, web_settings
     execute(web_settings, "UPDATE photos SET received_at = ?", hours_ago)
     assert asyncio.run(immich.maybe_alert(web_settings, db_path(web_settings), None)) is not None and len(alerts) == 1
     assert hub.get("/healthz").json()["oldestPendingMinutes"] >= 179
+
+
+# ---- Third review: key problems are never silent, and one bad photo gives way -------------
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The worker's clock, moved on by hand."""
+    ahead = [timedelta()]
+    monkeypatch.setattr(immich, "now", lambda: auth.now() + ahead[0])
+
+    def move(**by):
+        ahead[0] += timedelta(**by)
+    return move
+
+
+def key_alert(settings, last):
+    return asyncio.run(immich.maybe_key_alert(settings, db_path(settings), last))
+
+
+@pytest.mark.parametrize("cause", ["rejected", "unreadable"])
+def test_a_key_problem_alerts_every_12_hours_while_it_lasts(hub, web_settings, admin_session, alerts, clock, cause):
+    use_session(hub, admin_session)
+    set_key(hub)
+    photo(hub, X)
+    assert key_alert(web_settings, None) is None and alerts == []
+    run_worker(web_settings if cause == "rejected" else replace(web_settings, secrets_key=""), immich_photos([], assets=403))
+    last = key_alert(web_settings, None)
+    clock(hours=11, minutes=59)
+    last = key_alert(web_settings, last)
+    assert alerts == ["athena: photos waiting on a personal Immich key\nSomeone's own Immich key stopped working."
+                      " Their photos wait until they set a new key or remove it."]
+    for n in (2, 3):
+        clock(hours=12, minutes=1)
+        last = key_alert(web_settings, last)
+        assert len(alerts) == n
+    hub.delete("/v1/me/immich-key", headers=X)
+    clock(hours=13)
+    assert key_alert(web_settings, last) == last and len(alerts) == 3
+
+
+def test_a_key_alert_that_was_not_sent_is_tried_again_soon(hub, web_settings, admin_session, monkeypatch, clock):
+    use_session(hub, admin_session)
+    set_key(hub)
+    photo(hub, X)
+    run_worker(web_settings, immich_photos([], assets=403))
+    s = replace(web_settings, signal_url="https://signal.test", signal_token="t", signal_to="+1")
+    tries, answer = [], [500]
+
+    def signal(request):
+        tries.append(request)
+        return httpx.Response(answer[0])
+    monkeypatch.setattr(immich, "alert",
+                        lambda *a: notify.alert(*a, transport=httpx.MockTransport(signal), delays=()))
+    last = key_alert(s, None)
+    assert key_alert(s, last) == last and len(tries) == 1  # not on every pass
+    answer[0] = 201
+    clock(minutes=16)
+    last = key_alert(s, last)
+    clock(hours=11)
+    assert key_alert(s, last) == last and len(tries) == 2
+
+
+def test_alert_says_whether_it_was_sent(web_settings):
+    s = replace(web_settings, signal_url="https://signal.test", signal_token="t", signal_to="+1")
+
+    def down(request):
+        raise httpx.ConnectError("down")
+
+    def send_alert(handler, settings=s):
+        return asyncio.run(notify.alert(settings, "T", "M", transport=httpx.MockTransport(handler), delays=(0,)))
+    assert send_alert(lambda r: httpx.Response(201)) is True
+    for handler in (lambda r: httpx.Response(401), lambda r: httpx.Response(500), down):
+        assert send_alert(handler) is False
+    assert send_alert(lambda r: httpx.Response(201), web_settings) is False
+
+
+def test_the_worker_raises_key_alerts(hub, web_settings, admin_session, monkeypatch):
+    use_session(hub, admin_session)
+    set_key(hub)
+    photo(hub, X)
+    run_worker(web_settings, immich_photos([], assets=403))
+    stopped = asyncio.Event()
+
+    async def fake_alert(settings, title, message):
+        stopped.set()
+        return True
+
+    async def no_uploads(*args, **kw):
+        pass
+    monkeypatch.setattr(immich, "alert", fake_alert)
+    monkeypatch.setattr(immich, "upload_pending", no_uploads)
+
+    async def go():
+        await asyncio.wait_for(real_worker(web_settings, db_path(web_settings), stopped), timeout=3)
+    asyncio.run(go())
+    assert stopped.is_set()
+
+
+@pytest.mark.parametrize("secrets_key", ["", Fernet.generate_key().decode()])
+def test_an_unreadable_key_shows_and_can_be_removed(hub, web_settings, admin_session, secrets_key):
+    use_session(hub, admin_session)
+    set_key(hub)
+    with TestClient(create_app(replace(web_settings, secrets_key=secrets_key)), base_url=str(hub.base_url)) as c:
+        use_session(c, admin_session)
+        assert c.get("/v1/me").json()["immichKey"] == key_state(True, "unreadable", available=bool(secrets_key))
+        assert c.delete("/v1/me/immich-key", headers=X).status_code == 204
+        assert c.get("/v1/me").json()["immichKey"] == key_state(available=bool(secrets_key))
+
+
+def test_dashboard_immich_key_view():
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+    keys = [None, key_state(available=False), key_state(), key_state(True), key_state(True, "rejected"), key_state(True, "unreadable"),
+            key_state(True, "unreadable", available=False)]
+    script = js_function("dashboard.js", "immichKeyView") + f"""
+console.log(JSON.stringify({json.dumps(keys)}.map((k) => {{ const v = immichKeyView(k); return [v.show, v.canSet, v.canRemove, v.problem]; }})));"""
+    r = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    f, t = False, True
+    assert json.loads(r.stdout) == [[f, f, f, f], [f, f, f, f], [t, t, f, f], [t, t, t, f], [t, t, t, t], [t, t, t, t], [t, f, t, t]]
+
+
+def test_failed_originals_are_kept_7_days_from_failing(hub, frame, web_settings, clock):
+    photo(hub, bearer(pair_phone(hub, frame, person="Sam")))
+    execute(web_settings, "UPDATE photos SET received_at = ?", auth.iso(auth.now() - timedelta(days=30)))
+    run_worker(web_settings, immich_photos([], assets=400))
+    original = Path(rows(web_settings, "SELECT original_path FROM photos")[0]["original_path"])
+    clock(days=6)
+    immich.cleanup(web_settings, db_path(web_settings))
+    assert original.exists()
+    clock(days=2)
+    immich.cleanup(web_settings, db_path(web_settings))
+    assert not original.exists()
+
+
+def test_photos_that_failed_before_failed_at_go_by_when_they_came(hub, frame, web_settings):
+    photo(hub, bearer(pair_phone(hub, frame, person="Sam")))
+    execute(web_settings, "UPDATE photos SET immich_status = 'failed', received_at = ?", auth.iso(auth.now() - timedelta(days=8)))
+    immich.cleanup(web_settings, db_path(web_settings))
+    assert rows(web_settings, "SELECT original_path FROM photos")[0]["original_path"] is None
+
+
+def test_a_passed_recheck_resets_attempts(hub, web_settings, admin_session):
+    use_session(hub, admin_session)
+    set_key(hub)
+    photo(hub, X)
+    run_worker(web_settings, immich_photos([], assets=403))
+    execute(web_settings, "UPDATE photos SET attempts = ?", immich.MAX_ATTEMPTS - 1)
+    rejected_hours_ago(web_settings, 7)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "u1"} if request.url.path == "/api/users/me" else EDITOR)
+        return httpx.Response(503)
+    run_worker(web_settings, handler)
+    assert rows(web_settings, "SELECT immich_status, attempts FROM photos") == [{"immich_status": "pending", "attempts": 1}]
+
+
+def recheck_round(settings, clock, refuses):
+    """Six hours on: the recheck passes, then uploads go through unless `refuses(request)`."""
+    clock(hours=7)
+
+    def handler(request):
+        if request.url.path == "/api/users/me":
+            return httpx.Response(200, json={"id": "u1"})
+        if request.url.path == "/api/albums/album-1":
+            return httpx.Response(200, json=EDITOR)
+        if request.url.path == "/api/assets" and refuses(request):
+            return httpx.Response(403)
+        if request.url.path == "/api/assets":
+            return httpx.Response(201, json={"id": "asset"})
+        return httpx.Response(200, json=[{"success": True}])
+    run_worker(settings, handler)
+
+
+def test_a_photo_refused_three_times_by_a_working_key_fails_alone(hub, web_settings, admin_session, clock):
+    use_session(hub, admin_session)
+    set_key(hub)
+    bad = photo(hub, X)
+    run_worker(web_settings, immich_photos([], assets=403))
+    for refusals in (2, 3):
+        assert hub.get("/v1/me").json()["immichKey"]["status"] == "rejected"
+        assert rows(web_settings, f"SELECT immich_status FROM photos WHERE id = '{bad}'") == [{"immich_status": "pending"}]
+        good = photo(hub, X)
+        recheck_round(web_settings, clock, lambda r: bad.encode() in r.content)
+        row = rows(web_settings, f"SELECT * FROM photos WHERE id = '{bad}'")[0]
+        assert row["key_refusals"] == refusals
+        assert rows(web_settings, f"SELECT immich_status FROM photos WHERE id = '{good}'") == [{"immich_status": "uploaded"}]
+    assert row["immich_status"] == "failed" and row["failed_at"] and Path(row["original_path"]).exists()
+    assert hub.get("/v1/me").json()["immichKey"] == key_state(True)
+    # A new key gives it a fresh start
+    set_key(hub)
+    row = rows(web_settings, f"SELECT * FROM photos WHERE id = '{bad}'")[0]
+    assert (row["immich_status"], row["key_refusals"], row["key_refused_at"], row["failed_at"]) == ("pending", 0, None, None)
+
+
+def test_a_key_that_passes_the_check_but_cannot_upload_costs_no_photos(hub, web_settings, admin_session, clock):
+    use_session(hub, admin_session)
+    set_key(hub)
+    for _ in range(2):
+        photo(hub, X)
+    run_worker(web_settings, immich_photos([], assets=403))
+    for _ in range(12):
+        recheck_round(web_settings, clock, lambda r: True)
+    assert {r["immich_status"] for r in rows(web_settings, "SELECT * FROM photos")} == {"pending"}
+    assert hub.get("/v1/me").json()["immichKey"]["status"] == "rejected"

@@ -6,7 +6,7 @@ import { Alert } from 'react-native';
 import { Body, Button, Card, ErrorText, Field, Screen, Title } from '../../components/ui';
 import { ApiError, api, describeError } from '../../lib/api';
 import { API_HOST } from '../../lib/config';
-import { immichKeyNote } from '../../lib/immichKey';
+import { immichKeyNote, showImmichKey } from '../../lib/immichKey';
 import { RUNNING_UPDATE } from '../../lib/otaUpdates';
 import { signOut, updateMe, useSession, type Me } from '../../lib/session';
 
@@ -98,7 +98,7 @@ export default function Settings() {
         <Button title="Save" onPress={save} busy={busy} disabled={!dirty || !name.trim() || !device.trim()} />
       </Card>
 
-      {me?.immichKey?.available ? <ImmichKey me={me} /> : null}
+      {me && showImmichKey(me.immichKey) ? <ImmichKey me={me} /> : null}
 
       <Card>
         <Title>Pairing</Title>
@@ -116,6 +116,7 @@ export default function Settings() {
 /** Your own Immich API key, so photos you send land in your Immich account. The hub never sends the key back. */
 function ImmichKey({ me }: { me: Me }) {
   const isSet = me.immichKey?.set ?? false;
+  const available = me.immichKey?.available ?? false;
   const status = immichKeyNote(me.immichKey);
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
@@ -149,7 +150,7 @@ function ImmichKey({ me }: { me: Me }) {
           setNote('');
           try {
             await api.removeImmichKey();
-            await updateMe({ ...me, immichKey: { available: true, set: false, status: 'ok' } });
+            await updateMe({ ...me, immichKey: { available, set: false, status: 'ok' } });
             setNote('Key removed.');
           } catch (e) {
             setError(describeError(e));
@@ -167,23 +168,25 @@ function ImmichKey({ me }: { me: Me }) {
         household album has to be shared with your Immich account first.
       </Body>
       {status.problem ? <ErrorText>{status.text}</ErrorText> : <Body>{status.text}</Body>}
-      <Field
-        label={isSet ? 'Replace your Immich API key' : 'Your Immich API key'}
-        value={key}
-        onChangeText={(t) => {
-          setKey(t);
-          setNote('');
-        }}
-        secureTextEntry
-        autoCapitalize="none"
-        autoCorrect={false}
-        autoComplete="off"
-        textContentType="none"
-        maxLength={200}
-      />
+      {available ? (
+        <Field
+          label={isSet ? 'Replace your Immich API key' : 'Your Immich API key'}
+          value={key}
+          onChangeText={(t) => {
+            setKey(t);
+            setNote('');
+          }}
+          secureTextEntry
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoComplete="off"
+          textContentType="none"
+          maxLength={200}
+        />
+      ) : null}
       <ErrorText>{error}</ErrorText>
       {note ? <Body muted>{note}</Body> : null}
-      <Button title="Save key" onPress={save} busy={busy} disabled={!key.trim()} />
+      {available ? <Button title="Save key" onPress={save} busy={busy} disabled={!key.trim()} /> : null}
       {isSet ? <Button title="Remove key" kind="danger" onPress={confirmRemove} disabled={busy} /> : null}
     </Card>
   );

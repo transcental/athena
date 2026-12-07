@@ -635,10 +635,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def immich_key_state(c, person_id) -> dict:
         """Whether this person can set their own Immich key, and whether they have. Never the key itself."""
-        row = c.execute("SELECT immich_key_enc IS NOT NULL, immich_key_status FROM people WHERE id = ?", (person_id,)).fetchone()
-        is_set = bool(row and row[0])
-        return {"available": settings.personal_keys_enabled, "set": is_set,
-                "status": "rejected" if is_set and row[1] == "rejected" else "ok"}
+        row = c.execute("SELECT immich_key_enc, immich_key_status FROM people WHERE id = ?", (person_id,)).fetchone()
+        status, is_set = "ok", bool(row and row["immich_key_enc"])
+        if is_set:
+            try:
+                secretbox.decrypt(settings.secrets_key, row["immich_key_enc"])
+                status = row["immich_key_status"] or "ok"
+            except secretbox.Unreadable:
+                status = "unreadable"
+        return {"available": settings.personal_keys_enabled, "set": is_set, "status": status}
 
     @app.get("/v1/me")
     def me(client=Depends(require("me"))):

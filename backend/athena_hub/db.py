@@ -93,9 +93,11 @@ MIGRATIONS = [
     );
     CREATE INDEX updates_latest ON updates (platform, runtime_version, created_at);
     """,
-    # Photos in the frame's stock AiMOR app, which the frame lists and uploads so admins can add them to Immich.
-    # photo_id links the photos row made when one was added. People may also set their own Immich API key,
-    # stored Fernet-encrypted with ATHENA_SECRETS_KEY. Frames need the new scope; frozen like the earlier one.
+    # Photos in the frame's stock AiMOR app, which the frame lists and uploads so admins can add them to Immich; photo_id
+    # links the photos row made when one was added. Frames need the new scope; frozen like the earlier one.
+    # People's own Immich keys, Fernet-encrypted with ATHENA_SECRETS_KEY: immich_key_status is 'rejected' once Immich
+    # refuses one, and immich_key_checked_at when that was last tried. For photos: which key uploaded the Immich asset
+    # ("household" or "person:<id>:<key hash>"), when it failed for good, and its sender's key being refused for it.
     """
     UPDATE clients SET scopes = '["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read", "aimor:write"]' WHERE kind = 'frame';
     CREATE TABLE aimor_photos (
@@ -103,16 +105,13 @@ MIGRATIONS = [
         reported_at TEXT NOT NULL, uploaded_at TEXT, photo_id TEXT
     );
     ALTER TABLE people ADD COLUMN immich_key_enc TEXT;
-    """,
-    # Whether Immich turned a person's own key away ('rejected'), and when Amber was last told. Which key uploaded a
-    # photo's asset ("household" or "person:<id>:<key hash>"), so a retry adds it to the album with that same key.
-    """
     ALTER TABLE people ADD COLUMN immich_key_status TEXT;
-    ALTER TABLE people ADD COLUMN immich_key_alerted_at TEXT;
+    ALTER TABLE people ADD COLUMN immich_key_checked_at TEXT;
     ALTER TABLE photos ADD COLUMN immich_uploader TEXT;
+    ALTER TABLE photos ADD COLUMN failed_at TEXT;
+    ALTER TABLE photos ADD COLUMN key_refused_at TEXT;
+    ALTER TABLE photos ADD COLUMN key_refusals INTEGER NOT NULL DEFAULT 0;
     """,
-    # When a refused personal key was last tried, so it can be checked again now and then
-    "ALTER TABLE people ADD COLUMN immich_key_checked_at TEXT;",
 ]
 
 

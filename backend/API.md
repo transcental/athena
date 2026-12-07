@@ -56,7 +56,8 @@ id from `python -m athena_hub.admin clients` or the dashboard's You tab, then se
 - `GET /v1/me` (phone, browser) → `{clientId, deviceName, person, isAdmin, immichKey: {available, set, status}}`;
   `PATCH /v1/me`; `DELETE /v1/me` (unpair). `immichKey.available` is true when the hub can take personal Immich keys
   (below); `set` says whether the caller's person has one; `status` is `rejected` when Immich has since turned that key
-  away, else `ok`. The key itself is never returned.
+  away, `unreadable` when the hub can't decrypt it (`ATHENA_SECRETS_KEY` changed or removed), else `ok`. The key itself
+  is never returned. A saved key can be removed even when `available` is false.
 - `GET /v1/me/photos` leaves out AiMOR photos an admin added to Immich (they were never sent from a device).
 - `POST /v1/photos` (phone, browser, visitor, receiver): raw image body, optional `Idempotency-Key` →
   201 `{id, seq, sha1}`. A client's uploads are handled one at a time: a request that arrives while another from the same
@@ -101,10 +102,15 @@ The key needs the Immich permissions `user.read`, `album.read`, `asset.upload` a
 Only the first two can be checked when it is set. If Immich later turns the key away (401/403 on the upload or album
 add, or 400 or `no_permission` from the album add: limited permissions, a revoked key, a role changed to viewer), the
 photo is not failed and not sent with the household key: it stays pending with `last_error` `personal_key_rejected`
-(not counted towards the 20 tries), and that person's other photos wait with it while everyone else's carry on. The
-hub checks a refused key again every 6 hours and carries on if it passes. Photos waiting on a personal key are left out
-of the "photos not reaching Immich" alert and of `/healthz` `oldestPendingMinutes`. The person's `immichKey.status` becomes `rejected`, and Amber gets one Signal alert per person per 12 h
-(naming the person id only).
+(not counted towards the 20 tries), the person's `immichKey.status` becomes `rejected`, and that person's other photos
+wait with it while everyone else's carry on. The hub checks a refused key again every 6 hours and carries on if it
+passes. If one photo keeps being refused while the same key gets others through in between, the third refusal fails
+that photo alone and the key stays `ok`.
+
+Photos waiting on a personal key are left out of the "photos not reaching Immich" alert and of `/healthz`
+`oldestPendingMinutes`. Instead Amber gets a Signal alert about them every 12 h for as long as it lasts, naming nobody.
+
+Originals of photos that failed for good are kept 7 days from when they failed.
 
 Each photo records which key uploaded its Immich asset (`immich_uploader`: `household`, or the person and a hash of
 the stored ciphertext). A retry of the album add uses that same key; if the person's key has since been removed or

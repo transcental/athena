@@ -456,18 +456,26 @@ function showAccount() {
   showImmichKey(state.me.immichKey);
 }
 
-// The key itself never comes back from the hub: only whether one is set
+// What to show for GET /v1/me's immichKey. The key itself never comes back. A saved key can always be removed, even
+// when the hub can't take new ones.
+function immichKeyView(key) {
+  const { available = false, set = false, status = "ok" } = key || {};
+  const problem = set && (status !== "ok" || !available);
+  let text = "No key set: photos you send are saved with the household's account.";
+  if (problem) text = available ? "Your Immich key stopped working: set a new one or remove it." : "Your Immich key stopped working: remove it.";
+  else if (set) text = "Your key is set: photos you send go to your Immich account.";
+  return { show: available || set, canSet: available, canRemove: set, problem, text };
+}
+
 function showImmichKey(key) {
-  const available = Boolean(key && key.available);
-  $("immich-form").classList.toggle("hidden", !available);
-  if (!available) return;
   state.me.immichKey = key;
-  const rejected = key.set && key.status === "rejected";
-  $("immich-state").textContent = rejected ? "Your Immich key stopped working: set a new one or remove it."
-    : key.set ? "Your key is set: photos you send go to your Immich account." : "No key set: photos you send are saved with the household's account.";
-  $("immich-state").classList.toggle("error", rejected);
-  $("immich-state").classList.toggle("muted", !rejected);
-  $("immich-remove").classList.toggle("hidden", !key.set);
+  const v = immichKeyView(key);
+  $("immich-form").classList.toggle("hidden", !v.show);
+  $("immich-set").classList.toggle("hidden", !v.canSet);
+  $("immich-remove").classList.toggle("hidden", !v.canRemove);
+  $("immich-state").textContent = v.text;
+  $("immich-state").classList.toggle("error", v.problem);
+  $("immich-state").classList.toggle("muted", !v.problem);
 }
 
 async function saveImmichKey(event) {

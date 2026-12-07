@@ -2,7 +2,7 @@
 
 export type Person = { id?: string; name: string; colour?: string | null };
 /** Whether the hub takes a personal Immich key, and whether this person has set one. The key itself never comes back. */
-export type ImmichKeyState = { available: boolean; set: boolean; status?: 'ok' | 'rejected' };
+export type ImmichKeyState = { available: boolean; set: boolean; status?: 'ok' | 'rejected' | 'unreadable' };
 export type Me = { clientId?: string; deviceName?: string; person: Person | null; isAdmin?: boolean; immichKey?: ImmichKeyState };
 
 export type Session =

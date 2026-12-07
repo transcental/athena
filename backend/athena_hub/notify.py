@@ -26,9 +26,10 @@ def _reason(r: httpx.Response) -> str:
     return re.sub(r"\d", "#", text)[:160]
 
 
-async def alert(settings, title: str, message: str, transport=None, delays=RETRY_DELAYS) -> None:
+async def alert(settings, title: str, message: str, transport=None, delays=RETRY_DELAYS) -> bool:
+    """Whether the alert was sent. Never raises."""
     if not (settings.signal_url and settings.signal_token and settings.signal_to):
-        return
+        return False
     body = {"message": f"{title}\n{message}", "recipients": [settings.signal_to]}
     if settings.signal_from:
         body["number"] = settings.signal_from
@@ -39,13 +40,14 @@ async def alert(settings, title: str, message: str, transport=None, delays=RETRY
                     r = await client.post(f"{settings.signal_url}/v2/send", json=body,
                                           headers={"Authorization": f"Bearer {settings.signal_token}"})
                 if r.status_code < 300:
-                    return
+                    return True
                 if r.status_code in (401, 403) or attempt == len(delays):
                     log.warning("alert rejected: HTTP %s %s", r.status_code, _reason(r))
-                    return
+                    return False
                 log.info("alert refused (HTTP %s %s), retrying", r.status_code, _reason(r))
             except Exception as exc:
                 if attempt == len(delays):
                     log.warning("alert failed: %s", type(exc).__name__)
-                    return
+                    return False
             await asyncio.sleep(delays[attempt])
+    return False
