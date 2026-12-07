@@ -188,6 +188,18 @@ class WebPairRequest(BaseModel):
     deviceName: str = Field(min_length=1, max_length=60)
 
 
+class LinkRequest(BaseModel):
+    code: str = Field(max_length=20)
+    deviceName: str = Field(min_length=1, max_length=60)
+    platform: str = Field(pattern="^(ios|android)$")
+    appVersion: str = Field(default="", max_length=20)
+
+
+class WebLinkRequest(BaseModel):
+    code: str = Field(max_length=20)
+    deviceName: str = Field(min_length=1, max_length=60)
+
+
 class CredentialRequest(BaseModel):
     credential: dict
 
@@ -271,6 +283,11 @@ def check_admins(c, admin_persons: frozenset[int]) -> None:
         raise RuntimeError(f"ATHENA_ADMIN_PERSONS has person ids nobody has yet: {missing}. The next person to pair would get"
                            " that id and be an admin. Leave it empty until you have paired, then read your person id from"
                            " `python -m athena_hub.admin clients` or the dashboard's You tab.")
+    # A merged id never comes back (its row stays), so naming one is harmless, but only the surviving id counts now
+    for r in c.execute("SELECT id, merged_into FROM people WHERE merged_into IS NOT NULL"):
+        if r["id"] in admin_persons:
+            log.warning("ATHENA_ADMIN_PERSONS names person %s, who was merged into person %s. Only the surviving id counts:"
+                        " list %s if they should be an admin, and drop %s.", r["id"], r["merged_into"], r["merged_into"], r["id"])
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -591,9 +608,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             verified = web.verify_registration(settings, body.credential, challenge)
             try:
                 with db.transaction(c):
-                    c.execute("INSERT INTO passkeys (credential_id, client_id, person_id, public_key, sign_count, created_at) VALUES (?,?,?,?,?,?)",
+                    # The passkey keeps the user handle its options carried, which is its person's. Should this browser
+                    # have joined someone else meanwhile, that handle is no longer the one it would get.
+                    row = c.execute("SELECT cl.person_id, pe.webauthn_user_id FROM clients cl JOIN people pe ON pe.id = cl.person_id"
+                                    " WHERE cl.id = ?", (client["id"],)).fetchone()
+                    if row is None or row["person_id"] != client["person_id"]:
+                        raise web.bad_credential()
+                    handle = row["webauthn_user_id"]
+                    c.execute("INSERT INTO passkeys (credential_id, client_id, person_id, public_key, sign_count, created_at, user_handle)"
+                              " VALUES (?,?,?,?,?,?,?)",
                               (web.bytes_to_base64url(verified.credential_id), client["id"], client["person_id"],
-                               verified.credential_public_key, verified.sign_count, auth.iso(auth.now())))
+                               verified.credential_public_key, verified.sign_count, auth.iso(auth.now()), handle))
                     auth.audit(c, client["id"], "passkey_register", client["id"])
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "already_registered")
@@ -613,12 +638,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c:
             with db.transaction(c):
                 challenge = web.take_challenge(c, body.credential, "login")
-            # The session belongs to the browser that registered the passkey, so revoking that browser shuts this out too
-            row = c.execute("SELECT pk.client_id, pk.public_key, pk.sign_count, cl.person_id, pe.webauthn_user_id FROM passkeys pk"
-                            " JOIN clients cl ON cl.id = pk.client_id JOIN people pe ON pe.id = cl.person_id"
+            # The session belongs to the browser that registered the passkey, so revoking that browser shuts this out too.
+            # The user handle is the one the passkey was made with: a browser that joined another person since keeps
+            # logging in with it, as that person.
+            row = c.execute("SELECT pk.client_id, pk.public_key, pk.sign_count, pk.user_handle, cl.person_id FROM passkeys pk"
+                            " JOIN clients cl ON cl.id = pk.client_id"
                             " WHERE pk.credential_id = ? AND cl.revoked_at IS NULL", (cred_id,)).fetchone()
             handle = web.user_handle(body.credential)
-            if row is None or (handle is not None and handle != row["webauthn_user_id"]):
+            if row is None or (handle is not None and handle != row["user_handle"]):
                 raise web.bad_credential()
             sign_count = web.verify_login(settings, body.credential, challenge, row["public_key"], row["sign_count"])
             with db.transaction(c):
@@ -637,6 +664,104 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response = Response(status_code=204)
         clear_session(response)
         return response
+
+    # ---- Linking devices to one person ----------------------------------------------
+
+    def take_link_code(c, code: str):
+        """Uses up a link code and returns its row. Failures all look the same, and count as guesses."""
+        row = auth.find_link_code(c, code)
+        if row is None or not auth.use_link_code(c, row):
+            raise HTTPException(400, "invalid_code")
+        return row
+
+    @app.post("/v1/me/link-code", status_code=201)
+    def link_code(client=Depends(require("me"))):
+        if client["person_id"] is None:
+            raise HTTPException(400, "no_person")
+        with db.closing(conn()) as c, db.transaction(c):
+            recent = c.execute("SELECT count(*) FROM link_codes WHERE person_id = ? AND created_at > ?",
+                               (client["person_id"], auth.iso(auth.now() - timedelta(hours=1)))).fetchone()[0]
+            if recent >= 10:
+                raise HTTPException(429, "rate_limited")
+            code = auth.create_link_code(c, client)
+            auth.audit(c, client["id"], "link_code", str(client["person_id"]))
+        return {"code": code, "expiresInS": int(auth.LINK_CODE_TTL.total_seconds())}
+
+    @app.post("/v1/link", status_code=201)
+    async def link(body: LinkRequest, request: Request):
+        """A new phone joins the person whose device made the code, instead of becoming someone new."""
+        check_guessing(request)
+        with db.closing(conn()) as c:
+            try:
+                with db.transaction(c):
+                    code = take_link_code(c, body.code)
+                    person_id = code["person_id"]
+                    client_id, token = auth.create_client(c, "phone", clean_name(body.deviceName, 60), person_id, body.platform,
+                                                          clean_name(body.appVersion, 20))
+                    auth.audit(c, code["created_by_client"], "link", client_id)
+                    person = person_of(c, person_id)
+            except HTTPException:
+                record_failure(request)
+                raise
+        notify_later("athena: new phone linked", f"New {body.platform} client {client_id} joined person {person_id} with a link code."
+                                                 f" Revoke: python -m athena_hub.admin revoke {client_id}")
+        return {"token": token, "clientId": client_id, "person": person, "isAdmin": person_id in settings.admin_persons}
+
+    @app.post("/v1/web/link", status_code=201, dependencies=[Depends(csrf)])
+    async def web_link(body: WebLinkRequest, request: Request, response: Response):
+        """A new browser joins the person whose device made the code. It should then register a passkey."""
+        check_guessing(request)
+        with db.closing(conn()) as c:
+            try:
+                with db.transaction(c):
+                    code = take_link_code(c, body.code)
+                    person_id = code["person_id"]
+                    client_id, _ = auth.create_client(c, "browser", clean_name(body.deviceName, 60), person_id, "web")
+                    session = auth.create_session(c, client_id)
+                    auth.audit(c, code["created_by_client"], "web_link", client_id)
+                    person = person_of(c, person_id)
+            except HTTPException:
+                record_failure(request)
+                raise
+        set_session(response, session)
+        notify_later("athena: new browser linked", f"New browser client {client_id} joined person {person_id} with a link code."
+                                                   f" Revoke: python -m athena_hub.admin revoke {client_id}")
+        return {"clientId": client_id, "person": person, "isAdmin": person_id in settings.admin_persons}
+
+    @app.post("/v1/me/join")
+    async def join(body: CodeRequest, request: Request, client=Depends(require("me"))):
+        """The calling device moves to the code's person. If that leaves its old person with no active device, the old
+        person is merged into the new one (see auth.merge_people); otherwise only this device moves."""
+        if client["person_id"] is None:
+            raise HTTPException(400, "no_person")
+        check_guessing(request)
+        with db.closing(conn()) as c:
+            try:
+                with db.transaction(c):
+                    code = auth.find_link_code(c, body.code)
+                    if code is None:
+                        raise HTTPException(400, "invalid_code")
+                    # Read again inside the transaction: another join from this device may have just moved it
+                    old = c.execute("SELECT person_id FROM clients WHERE id = ?", (client["id"],)).fetchone()[0]
+                    into = code["person_id"]
+                    # Left unused, so the code still works for the device it was meant for
+                    if old == into:
+                        raise HTTPException(409, "same_person")
+                    if not auth.use_link_code(c, code):
+                        raise HTTPException(400, "invalid_code")
+                    auth.move_client(c, client["id"], into)
+                    auth.audit(c, client["id"], "client_joined", f"{client['id']}:{old}->{into}")
+                    merged = c.execute("SELECT 1 FROM clients WHERE person_id = ? AND revoked_at IS NULL", (old,)).fetchone() is None
+                    if merged:
+                        auth.merge_people(c, old, into, client["id"])
+                    person = person_of(c, into)
+            except HTTPException as exc:
+                if exc.detail == "invalid_code":
+                    record_failure(request)
+                raise
+        notify_later("athena: device joined another person", f"Client {client['id']} moved from person {old} to person {into}"
+                                                             + (f"; person {old} was merged into {into}." if merged else "."))
+        return {"person": person, "isAdmin": into in settings.admin_persons, "merged": merged}
 
     # ---- Phones ---------------------------------------------------------------------
 
@@ -688,9 +813,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sealed = secretbox.encrypt(settings.secrets_key, key)
         with db.closing(conn()) as c, db.transaction(c):
             # Read again: a device revoked while Immich was checking the key must not leave one behind
-            fresh = c.execute("SELECT revoked_at FROM clients WHERE id = ?", (client["id"],)).fetchone()
+            fresh = c.execute("SELECT revoked_at, person_id FROM clients WHERE id = ?", (client["id"],)).fetchone()
             if fresh is None or fresh["revoked_at"] is not None:
                 raise HTTPException(401, "unauthorized")
+            # Or one that joined another person meanwhile: the key would land on someone it wasn't saved for
+            if fresh["person_id"] != client["person_id"]:
+                raise HTTPException(409, "person_changed")
             c.execute("UPDATE people SET immich_key_enc = ? WHERE id = ?", (sealed, client["person_id"]))
             auth.immich_key_changed(c, client["person_id"])
             auth.audit(c, client["id"], "immich_key_set", str(client["person_id"]))

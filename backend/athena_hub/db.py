@@ -124,6 +124,20 @@ MIGRATIONS = [
     UPDATE clients SET scopes = json_insert(scopes, '$[#]', 'release:read')
      WHERE kind = 'frame' AND NOT EXISTS (SELECT 1 FROM json_each(clients.scopes) WHERE value = 'release:read');
     """,
+    # Linking devices to one person. A link code is made by one of a person's devices and lets another device join
+    # that person. Each passkey keeps the WebAuthn user handle it was made with, so a browser that moves to another
+    # person still logs in with it (filled in from its person for existing ones). A person merged into another stays
+    # as a row pointing at it, so their id is never handed out again: ATHENA_ADMIN_PERSONS may still name it.
+    """
+    CREATE TABLE link_codes (
+        code_sha256 TEXT PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people(id),
+        created_by_client TEXT NOT NULL REFERENCES clients(id), created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT
+    );
+    CREATE INDEX link_codes_person ON link_codes (person_id);
+    ALTER TABLE passkeys ADD COLUMN user_handle TEXT;
+    UPDATE passkeys SET user_handle = (SELECT webauthn_user_id FROM people WHERE people.id = passkeys.person_id) WHERE user_handle IS NULL;
+    ALTER TABLE people ADD COLUMN merged_into INTEGER REFERENCES people(id);
+    """,
 ]
 
 

@@ -3,6 +3,7 @@
   token frame|receiver|agent <name>   create a token (printed once)
   clients                             list clients, with the person id each belongs to
   revoke <client-id>                  revoke a client
+  merge-people <from> <into>          move person <from>'s devices, photos, calendars and passkeys to person <into>
 """
 import os
 import sys
@@ -34,6 +35,17 @@ def main(argv: list[str]) -> int:
             n = auth.revoke_client(c, argv[1], None, "cli_revoke")
         print("revoked" if n else "no active client with that id")
         return 0 if n else 1
+    if len(argv) == 3 and argv[0] == "merge-people" and argv[1].isdigit() and argv[2].isdigit():
+        # Cleanup for people who paired twice. Counts only: names and devices are in `clients`.
+        try:
+            with db.closing(db.connect(db_path)) as c, db.transaction(c):
+                counts = auth.merge_people(c, int(argv[1]), int(argv[2]), None)
+        except ValueError:
+            print("both must be existing, unmerged, different person ids")
+            return 1
+        print(f"merged person {argv[1]} into person {argv[2]}: " + ", ".join(f"{n} {what}" for what, n in counts.items()))
+        print("Admin rights follow the surviving id: update ATHENA_ADMIN_PERSONS if needed.")
+        return 0
     print(__doc__)
     return 2
 

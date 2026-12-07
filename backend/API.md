@@ -24,7 +24,9 @@ existing clients of that kind the new list.
 **Admins** are people listed in `ATHENA_ADMIN_PERSONS` (comma-separated person ids). Admin is a property of the
 person, so all of that person's phones and browsers are admins. Person ids are handed out in pairing order, so the hub
 refuses to start if the list names an id nobody has yet (the next person to pair would get it). Pair first, read the
-id from `python -m athena_hub.admin clients` or the dashboard's You tab, then set it.
+id from `python -m athena_hub.admin clients` or the dashboard's You tab, then set it. When people are merged (see
+[Linking devices](#linking-devices-to-one-person)) only the surviving id counts; a merged id is never handed out
+again, so listing one is harmless (the hub logs a warning at startup).
 
 ## Pairing and sessions
 
@@ -42,16 +44,55 @@ id from `python -m athena_hub.admin clients` or the dashboard's You tab, then se
 - `POST /v1/web/logout` (session) → 204, clears the cookie. Also 204 with no valid session, so a stale tab can always log out.
 - Details the code settles:
   - Missing `X-Athena: 1` on a cookie-authenticated state-changing request → 403 `csrf`. The cookie-setting endpoints
-    (`/v1/web/pair`, passkey login, logout) need the header too.
+    (`/v1/web/pair`, `/v1/web/link`, passkey login, logout) need the header too.
   - Session cookie: random `ath_session_…` token (only its SHA-256 is stored), 30 days, `Path=/`. `Secure` is left off
     only when `ATHENA_PUBLIC_URL` is `http://localhost…`. The WebAuthn rp id is that URL's host, the origin its scheme and host.
   - Challenges live server-side for 5 minutes and are used up on the first verify attempt, pass or fail. Passkeys require
     user verification and a resident key. Registering the same credential twice → 409 `already_registered`; any bad
-    credential → 400 `invalid_credential` (as is a `userHandle` that isn't the person's, or a sign count that didn't go up).
+    credential → 400 `invalid_credential` (as is a `userHandle` other than the one the passkey was registered with, or
+    a sign count that didn't go up).
     At most 500 login challenges are live at once across the hub (then 429). Registration challenges are kept per
     browser: asking for a sixth drops that browser's oldest.
   - A passkey belongs to the browser client that registered it: logging in with it starts a new session for that client.
     Revoking (or unpairing) that browser ends its sessions and deletes its passkeys.
+
+## Linking devices to one person
+
+Pairing with a frame code always makes a new person. A link code, made on one of a person's devices, lets another
+device be that same person instead.
+
+- `POST /v1/me/link-code` (phone, browser) → 201 `{code, expiresInS: 600}`. 8 characters from the pairing alphabet,
+  single use, 10 minutes. One live code per person: a new one (from any of their devices) voids the last. Only its
+  SHA-256 is stored. 10 per hour per person, then 429 `rate_limited`. A code stops working when the device that made it
+  is revoked or moves to another person.
+- `POST /v1/link` `{code, deviceName, platform: ios|android, appVersion}` → 201 `{token, clientId, person, isAdmin}`:
+  a new `phone` client for the code's person (same shape as `/v1/pair`).
+- `POST /v1/web/link` `{code, deviceName}` (needs `X-Athena: 1`) → 201 `{clientId, person, isAdmin}` and sets the
+  session cookie: a new `browser` client for the code's person. The browser should then register a passkey.
+- `POST /v1/me/join` `{code}` (phone, browser) → 200 `{person, isAdmin, merged}`. The calling device moves to the
+  code's person.
+  - If its old person has no other active device, the old person is **merged** into the code's person (`merged: true`):
+    every client of theirs (revoked ones too, so their feedback follows), their photos, calendars and passkeys move.
+    The survivor keeps its own Immich key; if it has none, the merged person's key (and its status) moves to it. When
+    the merged person's key is dropped, their photos waiting on it or failed because of it are retried, as after
+    removing a key. The merged person's row stays, marked `merged_into`, so the id is never handed out again.
+  - Otherwise only this device moves (`merged: false`), with its own calendars and passkeys. Feedback is found through
+    the client that sent it, so its feedback goes with it. Photos it sent stay with the person they were sent as, as
+    does the Immich key.
+  - Either way the device's live link codes die, and so does any passkey registration it had started.
+  - 409 `same_person` if the code is the caller's own person's (the code stays usable). 400 `invalid_code` for a
+    wrong, expired or used code, never saying which.
+  - Audited as `client_joined` (`<client>:<old>-><new>`) and, when merged, `person_merged` (`<old>-><new>`).
+- Wrong codes on `/v1/link`, `/v1/web/link` and `/v1/me/join` count towards the same per-address limit as pairing
+  codes (10 per hour per address, 50 per 10 minutes across the hub), then 429 `rate_limited`.
+- Admin rights follow the person: a device that joins an admin's person is an admin, and one whose person was merged
+  into a non-admin isn't any more.
+- Passkeys keep working after a browser moves: each passkey is checked against the WebAuthn user handle it was
+  registered with, and logging in with it signs that browser in as its current person.
+- `PUT /v1/me/immich-key` answers 409 `person_changed` if the device joined another person while Immich was checking
+  the key; nothing is saved.
+- Cleanup for someone who paired twice: `python -m athena_hub.admin merge-people <from> <into>` does the same merge for
+  all of `<from>`'s devices and prints only counts.
 
 ## People and their things
 

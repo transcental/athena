@@ -342,7 +342,7 @@ async def maybe_key_alert(settings, db_path: Path, last_alert):
 def cleanup(settings, db_path: Path) -> None:
     """Retention: originals 24 h after upload (7 days after an upload fails for good), display copies beyond
     the newest 50, feedback 30 days after it was handled, calendars from phones that stopped syncing a week ago,
-    and dead browser sessions and passkey challenges."""
+    and dead browser sessions, passkey challenges and link codes."""
     tmp = Path(settings.data_dir) / "tmp"
     if tmp.exists():
         for f in tmp.iterdir():
@@ -362,6 +362,8 @@ def cleanup(settings, db_path: Path) -> None:
         conn.execute("DELETE FROM frame_events WHERE at < ?", (iso(now() - timedelta(days=1)),))
         conn.execute("DELETE FROM sessions WHERE expires_at < ? OR revoked_at < ?", (iso(now()), iso(now() - timedelta(days=1))))
         conn.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?", (iso(now()),))
+        # Kept a day past expiry: the hourly cap on making them counts recent ones
+        conn.execute("DELETE FROM link_codes WHERE expires_at < ?", (iso(now() - timedelta(days=1)),))
         cutoff = iso(now() - timedelta(hours=24))
         for row in conn.execute("SELECT id, original_path FROM photos WHERE immich_status='uploaded' AND original_path IS NOT NULL"
                                 " AND uploaded_at < ?", (cutoff,)).fetchall():
