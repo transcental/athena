@@ -1199,6 +1199,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c:
             return JSONResponse(frame_settings(c), headers={"Cache-Control": "no-store"})
 
+    @app.get("/v1/frame/feedback")
+    def frame_feedback(client=Depends(require("settings:read"))):
+        """What the frame shows about feedback: that some arrived, and what's being built or has shipped. Only the status
+        and the agent's own note: never the text, who sent it, or anything declined."""
+        day, week = (auth.iso(auth.now() - timedelta(days=d)) for d in (1, 7))
+        with db.closing(conn()) as c:
+            rows = c.execute("SELECT id, status, status_note, COALESCE(status_updated_at, received_at) AS at FROM feedback"
+                             " WHERE (status IN ('received', 'shipped') AND COALESCE(status_updated_at, received_at) > ?)"
+                             " OR (status = 'building' AND status_updated_at > ?) ORDER BY at DESC LIMIT 20", (day, week)).fetchall()
+        return JSONResponse({"items": [{"id": r["id"], "status": r["status"], "note": r["status_note"]} for r in rows]},
+                            headers={"Cache-Control": "no-store"})
+
     def inbox_items(c, after: int, frame_id: str):
         rows = c.execute("SELECT p.seq, p.sha1, p.source, p.received_at, pe.name, pe.colour FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
                          " WHERE p.seq > ? AND p.hidden_at IS NULL AND p.display_path IS NOT NULL ORDER BY p.seq LIMIT 50", (after,)).fetchall()

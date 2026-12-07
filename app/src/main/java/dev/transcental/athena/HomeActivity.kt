@@ -99,6 +99,7 @@ class HomeActivity : Activity() {
     private var lastSettings = 0L
     private var lastHubCalendar = 0L
     private var lastUpdateCheck = 0L
+    private var lastFeedback = 0L
 
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.UK)
     private val shortDate = DateTimeFormatter.ofPattern("EEE d MMM", Locale.UK)
@@ -216,6 +217,10 @@ class HomeActivity : Activity() {
         }
         if (c.hasHub && due(lastHubCalendar, if (dashboardVisible) 300 else 600, now)) {
             hub.syncCalendar(c); lastHubCalendar = now; changed = true
+        }
+        if (c.hasHub && due(lastFeedback, 60, now)) {
+            hub.syncFeedback(c)?.let { news -> main.post { feedbackNews(news) } }
+            lastFeedback = now; changed = true
         }
         if (changed) main.post { refreshText() }
     }
@@ -353,7 +358,7 @@ class HomeActivity : Activity() {
             alpha = 0f
         }
         updateOverlays()
-        findViewById<TextView>(R.id.place).animate().alpha(0.85f).setDuration(1500).start()
+        findViewById<TextView>(R.id.place).animate().alpha(1f).setDuration(1500).start()
     }
 
     /**
@@ -482,7 +487,7 @@ class HomeActivity : Activity() {
         // The night clock replaces the day clock panel, the place caption, the calendar card and the stats
         findViewById<TextView>(R.id.place).apply {
             animate().cancel()
-            alpha = 0.85f
+            alpha = 1f
         }
         updateOverlays()
         if (on) hideStats()
@@ -653,15 +658,26 @@ class HomeActivity : Activity() {
             main.removeCallbacks(hidePairingRunnable)
             main.postDelayed(hidePairingRunnable, 4_000)
         } else {
-            findViewById<TextView>(R.id.shared).apply {
-                text = message
-                animate().cancel()
-                visibility = View.VISIBLE
-                alpha = 0f
-                animate().alpha(1f).setStartDelay(0).setDuration(400).withEndAction {
-                    animate().alpha(0f).setStartDelay(6_000).setDuration(800).withEndAction { visibility = View.GONE }.start()
-                }.start()
-            }
+            showNotice(message, 6_000)
+        }
+    }
+
+    /** Feedback arrived, or is being built, or shipped. Not worth lighting up a dark room or covering anything for. */
+    private fun feedbackNews(message: String) {
+        if (night || findViewById<View>(R.id.shared).visibility == View.VISIBLE) return
+        showNotice(message, 10_000)
+    }
+
+    /** A short line at the top of the screen. */
+    private fun showNotice(message: String, ms: Long) {
+        findViewById<TextView>(R.id.shared).apply {
+            text = message
+            animate().cancel()
+            visibility = View.VISIBLE
+            alpha = 0f
+            animate().alpha(1f).setStartDelay(0).setDuration(400).withEndAction {
+                animate().alpha(0f).setStartDelay(ms).setDuration(800).withEndAction { visibility = View.GONE }.start()
+            }.start()
         }
     }
 
@@ -880,6 +896,14 @@ class HomeActivity : Activity() {
         val box = findViewById<LinearLayout>(R.id.factory)
         box.removeAllViews()
         box.addView(label("Software factory", 22f, muted = true))
+        // What the feedback agent is building; one item gets two lines, more get one each
+        val building = if (config.hasHub) hub.feedback.orEmpty().filter { it.status == "building" }.take(2) else emptyList()
+        building.forEach {
+            box.addView(label(if (it.note.isEmpty()) "Building some feedback" else "Building: ${it.note}", 22f, top = 10).apply {
+                maxLines = if (building.size == 1) 2 else 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+        }
         if (!config.hasFactory) {
             box.addView(label("Not connected yet", 28f, muted = true, top = 16))
             return
@@ -894,7 +918,7 @@ class HomeActivity : Activity() {
         counts.addView(count(s.waiting, "waiting", if (s.waiting > 0) "#F2B84B" else "#9AA3AF"))
         counts.addView(count(s.idle, "idle", "#9AA3AF"))
         box.addView(counts)
-        s.agents.filter { it.status != "idle" }.take(4).forEach { a ->
+        s.agents.filter { it.status != "idle" }.take(if (building.isEmpty()) 4 else 2).forEach { a ->
             val colour = when (a.status) {
                 "running", "initializing" -> "#6CCB8F"
                 "error" -> "#EF6B6B"

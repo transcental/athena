@@ -150,6 +150,9 @@ Non-admins get 403 `forbidden`.
 - `GET /v1/frame/inbox?after=<seq>`: long-poll, see the code.
 - `GET /v1/frame/photos/{seq}.jpg`, `POST /v1/frame/photos/{seq}/hide`.
 - `GET /v1/frame/calendar?start=&end=`.
+- `GET /v1/frame/feedback` → `{"items": [{"id", "status", "note"}]}`, newest change first: feedback received or shipped in the
+  last day, or being built. `note` is the agent's own one-line note, shown on the frame for the whole household; the
+  feedback text, its sender and declined items are never included.
 - `GET /v1/frame/settings` → frame settings. The frame overlays these on its pushed config every few minutes.
 - `PUT /v1/frame/aimor` `{items: [{sha1, name, bytes}]}` → `{missing: [sha1]}`. The frame's full list of AiMOR photos
   (at most 2000; body cap 1 MB). `sha1` is 40 hex characters (stored lower-case), `name` ≤ 255 characters (stored as

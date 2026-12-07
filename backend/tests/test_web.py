@@ -528,6 +528,29 @@ def test_feedback_status_reaches_the_sender(hub, frame, web_settings):
     assert hub.get("/v1/me/feedback", headers=bearer(phone)).json()["items"] == []
 
 
+def test_frame_sees_feedback_progress_but_never_what_was_sent(hub, frame, web_settings):
+    pair_browser(hub, frame, person="Sam")
+    fids = [hub.post("/v1/feedback", data={"text": f"Secret wish {i}", "category": "idea"}, headers=X).json()["id"] for i in range(5)]
+    agent = make_token(web_settings, "agent", "poller")
+    for fid, status in zip(fids[1:], ("triaged", "building", "shipped", "declined")):
+        hub.post(f"/v1/agent/feedback/{fid}/status", json={"status": status, "note": f"note {status}"}, headers=bearer(agent))
+
+    def shown():
+        r = hub.get("/v1/frame/feedback", headers=bearer(frame))
+        assert r.status_code == 200 and "Secret wish" not in r.text and "Sam" not in r.text
+        return {i["id"]: (i["status"], i["note"]) for i in r.json()["items"]}
+
+    received, _, building, shipped, _ = fids
+    assert shown() == {received: ("received", None), building: ("building", "note building"), shipped: ("shipped", "note shipped")}
+    # Old news drops off after a day; something still being built stays up to a week
+    for days, left in ((2, {building}), (8, set())):
+        at = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+        with db.closing(db.connect(db_path(web_settings))) as c:
+            c.execute("UPDATE feedback SET received_at = ?, status_updated_at = CASE WHEN status = 'received' THEN NULL ELSE ? END", (at, at))
+        assert set(shown()) == left
+    assert hub.get("/v1/frame/feedback", headers=bearer(agent)).status_code == 401
+
+
 def test_feedback_status_changes_alert_amber(hub, frame, web_settings, monkeypatch):
     sent = []
 
