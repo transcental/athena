@@ -57,7 +57,8 @@ jobs:
             echo "::notice::Coolify secrets missing: not deploying."; exit 0
           fi
           auth="Authorization: Bearer $COOLIFY_TOKEN"
-          dep=$(curl -fsS --max-redirs 0 -H "$auth" "$COOLIFY_URL/api/v1/deploy?uuid=$COOLIFY_HUB_APP&force=false" \
+          dep=$(curl -fsS --max-redirs 0 -X POST -H "$auth" -H "Content-Type: application/json" \
+                  -d "{\"uuid\": \"$COOLIFY_HUB_APP\", \"force\": false}" "$COOLIFY_URL/api/v1/deploy" \
                 | python3 -c 'import json,sys; print(json.load(sys.stdin)["deployments"][0]["deployment_uuid"])') \
             || { echo "::error::Coolify refused the deploy request"; exit 1; }
           echo "queued deployment ${dep:0:8}"

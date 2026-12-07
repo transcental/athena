@@ -6,7 +6,7 @@ import { Alert } from 'react-native';
 import { Body, Button, Card, ErrorText, Field, Screen, Title } from '../../components/ui';
 import { ApiError, api, describeError } from '../../lib/api';
 import { API_HOST } from '../../lib/config';
-import { immichKeyIntro, immichKeyNote, showImmichKey, unpairMessage } from '../../lib/immichKey';
+import { IMMICH_KEY_SCOPES, immichKeyIntro, immichKeyNote, showImmichKey, unpairMessage } from '../../lib/immichKey';
 import { RUNNING_UPDATE } from '../../lib/otaUpdates';
 import { signOut, updateMe, useSession, type Me } from '../../lib/session';
 
@@ -165,6 +165,7 @@ function ImmichKey({ me }: { me: Me }) {
     <Card>
       <Title>Immich</Title>
       {intro ? <Body muted>{intro}</Body> : null}
+      {available ? <Body muted>{IMMICH_KEY_SCOPES}</Body> : null}
       {status.problem ? <ErrorText>{status.text}</ErrorText> : <Body>{status.text}</Body>}
       {available ? (
         <Field

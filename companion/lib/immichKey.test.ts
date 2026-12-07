@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { immichKeyIntro, immichKeyNote, showImmichKey, unpairMessage } from './immichKey.ts';
+import { IMMICH_KEY_SCOPES, immichKeyIntro, immichKeyNote, showImmichKey, unpairMessage } from './immichKey.ts';
 import type { ImmichKeyState } from './restore.ts';
 
 test('a key that stopped working asks for a new one', () => {
@@ -40,4 +40,8 @@ test('no invitation to add a key the hub would not take', () => {
 test('unpairing says what happens to a saved key and the photos waiting for it', () => {
   assert.match(unpairMessage({ available: true, set: true }), /key is removed too, and photos still waiting .* go to the household's instead/);
   for (const key of [undefined, { available: true, set: false }]) assert.doesNotMatch(unpairMessage(key), /Immich/);
+});
+
+test('the key permissions named match what the hub calls', () => {
+  for (const scope of ['asset.upload', 'albumAsset.create', 'user.read', 'album.read']) assert.ok(IMMICH_KEY_SCOPES.includes(scope), scope);
 });

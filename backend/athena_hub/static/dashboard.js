@@ -479,6 +479,7 @@ function showImmichKey(key) {
   const v = immichKeyView(key);
   $("immich-form").classList.toggle("hidden", !v.show);
   $("immich-intro").classList.toggle("hidden", !v.canSet);
+  $("immich-scopes").classList.toggle("hidden", !v.canSet);
   $("immich-set").classList.toggle("hidden", !v.canSet);
   $("immich-remove").classList.toggle("hidden", !v.canRemove);
   $("immich-state").textContent = v.text;
