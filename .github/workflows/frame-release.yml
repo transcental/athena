@@ -1,0 +1,111 @@
+# Builds the frame app (app/) and publishes release builds to athena-hub, where frames pick them up by themselves
+# (README.md, "Self-update"). Every push and pull request that touches the app gets the unit tests and an unsigned
+# test build, which is thrown away. Only a push to main or a manual run, with the secrets listed in the README, makes
+# a real build: versionCode 100 + the run number, signed with the frame release key, and sent straight from this job
+# to the hub. Nothing is ever uploaded as an artifact: the APK holds no secrets (config is pushed to the frame
+# separately), but the repo is public and real builds stay off it like the companion app's.
+name: frame-release
+
+on:
+  push:
+    paths:
+      - 'app/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'scripts/publish-frame-release.py'
+      - '.github/workflows/frame-release.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'scripts/publish-frame-release.py'
+      - '.github/workflows/frame-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# On main, one run at a time, oldest first, so releases reach the hub in versionCode order (the hub refuses one that
+# isn't newer than the last); elsewhere a new push replaces the run before it
+concurrency:
+  group: frame-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide what to build
+        id: mode
+        env:
+          HAS_KEYSTORE: ${{ secrets.FRAME_KEYSTORE_BASE64 != '' }}
+          HAS_PASSWORD: ${{ secrets.FRAME_KEYSTORE_PASSWORD != '' }}
+          HAS_API_URL: ${{ secrets.ATHENA_API_URL != '' }}
+          HAS_TOKEN: ${{ secrets.ATHENA_UPDATES_TOKEN != '' }}
+          # Only main publishes, manual runs included: a release from another branch would put unmerged code on the frames
+          # and could beat main's own run to a versionCode (the hub refuses one that isn't newer)
+          WANTED: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') }}
+        run: |
+          # Frames already run versionCode 3 (debug builds); CI releases start above anything built by hand
+          echo "FRAME_BUILD_NUMBER=$((100 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          if [ "$WANTED" = true ] && [ "$HAS_KEYSTORE" = true ]; then
+            # A signed build that can't be published helps nobody, and an unsigned one can't be installed
+            missing=""
+            [ "$HAS_PASSWORD" = true ] || missing="$missing FRAME_KEYSTORE_PASSWORD"
+            [ "$HAS_API_URL" = true ] || missing="$missing ATHENA_API_URL"
+            [ "$HAS_TOKEN" = true ] || missing="$missing ATHENA_UPDATES_TOKEN"
+            if [ -n "$missing" ]; then echo "::error::FRAME_KEYSTORE_BASE64 is set but not:$missing"; exit 1; fi
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Test build: unsigned, published nowhere. Real builds run only on main or by hand, with the frame release key in secrets."
+          fi
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Release key
+        if: steps.mode.outputs.release == 'true'
+        env:
+          KEYSTORE: ${{ secrets.FRAME_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/frame.keystore"
+          echo "FRAME_KEYSTORE=$RUNNER_TEMP/frame.keystore" >> "$GITHUB_ENV"
+
+      # Without FRAME_KEYSTORE (test builds) Gradle leaves the release APK unsigned
+      - name: Test and build
+        env:
+          FRAME_KEYSTORE_PASSWORD: ${{ steps.mode.outputs.release == 'true' && secrets.FRAME_KEYSTORE_PASSWORD || '' }}
+          FRAME_KEY_ALIAS: frame
+        run: ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
+
+      - name: Remove key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/frame.keystore"
+
+      # Frames install with pm install -r, which refuses an unsigned APK; fail here rather than publish one
+      - name: Check the signature
+        if: steps.mode.outputs.release == 'true'
+        run: |
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)/apksigner"
+          "$apksigner" verify --min-sdk-version 23 app/build/outputs/apk/release/app-release.apk
+
+      # Straight from the build output: the hub gets the APK, the repo never does
+      - name: Publish to the hub
+        if: steps.mode.outputs.release == 'true'
+        env:
+          ATHENA_API_URL: ${{ secrets.ATHENA_API_URL }}
+          ATHENA_UPDATES_TOKEN: ${{ secrets.ATHENA_UPDATES_TOKEN }}
+        run: python3 scripts/publish-frame-release.py app/build/outputs/apk/release/app-release.apk

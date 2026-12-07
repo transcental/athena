@@ -34,6 +34,18 @@ Other scripts:
 
 Long-press the screen for a diagnostics page.
 
+## Self-update
+
+Changes to the frame app reach the frame without adb:
+
+1. `.github/workflows/frame-release.yml` runs the unit tests and builds a release APK on every push to main that touches the app (or by hand). It is numbered 100 + the run number (builds by hand stay at 3), signed with the frame release key and published to athena-hub by `scripts/publish-frame-release.py`. Pushes to other branches and pull requests get an unsigned test build that goes nowhere; nothing is ever kept as an artifact.
+2. With `hub` set in the config, the app asks the hub for the newest release soon after start and every 30 minutes. If it is newer than the running build, it downloads it to `files/update/athena.apk`, checks its SHA-256 and writes `files/update/ready` (`<versionCode> <sha256>`). The diagnostics page has an `update:` line.
+3. A root script on the frame (kept outside this repo) installs it with `pm install -r` and starts the app again. Android refuses an APK signed with another key or with a lower versionCode.
+
+Repository secrets: `FRAME_KEYSTORE_BASE64` (the release keystore, base64; key alias `frame`, key password the same as the store's), `FRAME_KEYSTORE_PASSWORD`, `ATHENA_API_URL` and `ATHENA_UPDATES_TOKEN` (a publisher token, scope `updates:publish`). Without the keystore every run is a test build. To build a signed release locally, set `FRAME_KEYSTORE` (a path), `FRAME_KEYSTORE_PASSWORD`, `FRAME_KEY_ALIAS` and `FRAME_BUILD_NUMBER`, then run `./gradlew :app:assembleRelease`.
+
+A frame running a build from `scripts/deploy.sh` (debug key) can't take a release-signed update in place. Switch it once over adb: uninstall the app, install the first CI release APK (from the hub at `/v1/updates/assets/<sha256>`, with the hash the publish step logged), then run `scripts/push-config.sh`, `scripts/sethome.sh dev.transcental.athena/.HomeActivity` and `adb shell pm grant dev.transcental.athena android.permission.READ_EXTERNAL_STORAGE`. After that, a debug build has to replace the release the same way (uninstall first).
+
 ## Companion app
 
 `companion/` is the phone app (Expo): pair with the frame, send photos from the share sheet or the app, share calendars and send feedback. It talks to athena-hub (`backend/`). See [`companion/README.md`](companion/README.md).

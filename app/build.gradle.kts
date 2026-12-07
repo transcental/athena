@@ -2,6 +2,14 @@ plugins {
     id("com.android.application")
 }
 
+// CI release builds (.github/workflows/frame-release.yml) set these: the build number becomes the versionCode, and
+// the keystore signs the release APK with the frame release key (its key password is the store password). Without
+// them a build is numbered and signed as always: debug builds with the local debug key, release builds unsigned.
+fun env(name: String): String? = providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() }
+val frameBuildNumber = env("FRAME_BUILD_NUMBER")?.toInt()
+val frameKeystore = env("FRAME_KEYSTORE")
+val ciRun = env("GITHUB_RUN_NUMBER")
+
 android {
     namespace = "dev.transcental.athena"
     compileSdk = 37
@@ -11,10 +19,30 @@ android {
         // The frame runs Android 6.0.1
         minSdk = 23
         targetSdk = 23
-        versionCode = 3
-        versionName = "0.3.0"
+        // The frame updates itself to any release whose versionCode is higher than its own; CI numbers from 100
+        versionCode = frameBuildNumber ?: 3
+        versionName = "0.3.0" + if (frameBuildNumber != null && ciRun != null) "-ci.$ciRun" else ""
         // Lets the app tell a real clock from the 1969 one the frame boots with
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
+    }
+
+    signingConfigs {
+        if (frameKeystore != null) {
+            create("frame") {
+                storeFile = file(frameKeystore)
+                storePassword = env("FRAME_KEYSTORE_PASSWORD") ?: error("FRAME_KEYSTORE is set but FRAME_KEYSTORE_PASSWORD isn't")
+                keyAlias = env("FRAME_KEY_ALIAS") ?: "frame"
+                keyPassword = storePassword
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            // Not minified: the APK is small, and R8 would gain little for the risk of stripping something used reflectively
+            isMinifyEnabled = false
+            if (frameKeystore != null) signingConfig = signingConfigs.getByName("frame")
+        }
     }
 
     buildFeatures {

@@ -9,10 +9,10 @@ SCOPES = {
     "phone": ["photos:upload", "calendar:write", "feedback:write", "me"],
     "browser": ["photos:upload", "feedback:write", "me", "dashboard"],
     "web": ["photos:upload"],
-    "frame": ["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read", "aimor:write"],
+    "frame": ["inbox:read", "inbox:hide", "agenda:read", "pairing:create", "settings:read", "aimor:write", "release:read"],
     "receiver": ["photos:upload"],
     "agent": ["feedback:read", "feedback:ack", "feedback:status"],
-    # CI publishing over-the-air updates for the companion app
+    # CI publishing over-the-air updates for the companion app and frame releases
     "publisher": ["updates:publish"],
 }
 # Kinds created from token hashes at startup (ATHENA_BOOTSTRAP_CLIENTS) rather than by pairing

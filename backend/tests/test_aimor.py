@@ -91,7 +91,8 @@ def test_existing_frames_get_the_aimor_scope(tmp_path, monkeypatch):
     token = auth.new_token("frame")
     with db.closing(db.connect(path)) as c:
         c.execute("INSERT INTO clients (id, kind, name, scopes, token_sha256, created_at) VALUES (?,?,?,?,?,?)",
-                  (auth.new_client_id(), "frame", "frame", json.dumps(auth.SCOPES["frame"][:-1]), auth.sha256(token), auth.iso(auth.now())))
+                  (auth.new_client_id(), "frame", "frame", json.dumps([x for x in auth.SCOPES["frame"] if x not in ("aimor:write", "release:read")]),
+                   auth.sha256(token), auth.iso(auth.now())))
     monkeypatch.undo()
     with TestClient(create_app(Settings(data_dir=tmp_path, min_free_bytes=0))) as c:
         assert report(c, token, ("a.jpg", A)) == [sha1(A)]
@@ -1165,7 +1166,8 @@ def test_migration_adds_the_frame_scope_and_keeps_the_rest(tmp_path, monkeypatch
         for name, value in scopes.items():
             c.execute("INSERT INTO clients (id, kind, name, scopes, token_sha256, created_at) VALUES (?,?,?,?,?,'2026-12-07')",
                       (name, name.split("-")[0], name, json.dumps(value), name))
-    monkeypatch.setattr(db, "MIGRATIONS", migrations)
+    # Up to and including the AiMOR migration only: later ones (the frame release scope) are tested on their own
+    monkeypatch.setattr(db, "MIGRATIONS", migrations[:before + 1])
     db.migrate(path)
     with db.closing(db.connect(path)) as c:
         after = {r["id"]: json.loads(r["scopes"]) for r in c.execute("SELECT id, scopes FROM clients")}

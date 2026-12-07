@@ -113,6 +113,17 @@ MIGRATIONS = [
     ALTER TABLE photos ADD COLUMN key_refused_at TEXT;
     ALTER TABLE photos ADD COLUMN key_refusals INTEGER NOT NULL DEFAULT 0;
     """,
+    # Frame app builds from CI. The APK itself is an update asset; the frame fetches the newest and a root script installs it.
+    # Existing frames get the scope to read them. Added to what each frame already has rather than overwriting the list,
+    # so it can't undo a scope another migration added (or be undone by one).
+    """
+    CREATE TABLE frame_releases (
+        version_code INTEGER PRIMARY KEY, version_name TEXT NOT NULL, asset_key TEXT NOT NULL REFERENCES update_assets(key),
+        created_at TEXT NOT NULL
+    );
+    UPDATE clients SET scopes = json_insert(scopes, '$[#]', 'release:read')
+     WHERE kind = 'frame' AND NOT EXISTS (SELECT 1 FROM json_each(clients.scopes) WHERE value = 'release:read');
+    """,
 ]
 
 

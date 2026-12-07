@@ -10,7 +10,7 @@ Base URL: the hub's public URL (`ATHENA_PUBLIC_URL`). All bodies are JSON unless
 | Phone (companion app) | `Authorization: Bearer ath_phone_…` | `photos:upload`, `calendar:write`, `feedback:write`, `me` |
 | Browser (web dashboard) | `athena_session` cookie (Secure, HttpOnly, SameSite=Strict) + header `X-Athena: 1` on every state-changing request | `photos:upload`, `feedback:write`, `me`, `dashboard` |
 | Visitor (`/p`) | `Authorization: Bearer ath_web_…` (24 h, 50 uploads) | `photos:upload` |
-| Frame | `Authorization: Bearer ath_frame_…` | `inbox:read`, `inbox:hide`, `agenda:read`, `pairing:create`, `settings:read`, `aimor:write` |
+| Frame | `Authorization: Bearer ath_frame_…` | `inbox:read`, `inbox:hide`, `agenda:read`, `pairing:create`, `settings:read`, `aimor:write`, `release:read` |
 | Quick Share receiver | `Authorization: Bearer ath_receiver_…` | `photos:upload` |
 | Feedback agent | `Authorization: Bearer ath_agent_…` | `feedback:read`, `feedback:ack`, `feedback:status` |
 | Update publisher (CI) | `Authorization: Bearer ath_publisher_…` | `updates:publish` |
@@ -18,6 +18,8 @@ Base URL: the hub's public URL (`ATHENA_PUBLIC_URL`). All bodies are JSON unless
 Frame, receiver, agent and publisher clients are created at startup from token hashes in `ATHENA_BOOTSTRAP_CLIENTS`
 (JSON list of `{"kind", "name", "sha256"}`); the admin CLI can also mint frame, receiver and agent tokens.
 A token that is valid but lacks the route's scope gets 401 `unauthorized`, the same as no token.
+A client's scopes are copied onto its row when it is created; when a kind gains a scope, a numbered migration gives
+existing clients of that kind the new list.
 
 **Admins** are people listed in `ATHENA_ADMIN_PERSONS` (comma-separated person ids). Admin is a property of the
 person, so all of that person's phones and browsers are admins. Person ids are handed out in pairing order, so the hub
@@ -161,6 +163,7 @@ Non-admins get 403 `forbidden`.
     the last list). 413 `too_large` (over 40 MB; this route's body cap is 41 MB). 415 `unsupported_type`.
     422 `unreadable_image` / `too_many_pixels`. 507 `low_disk`, or `aimor_full` when the AiMOR originals held would
     go over `ATHENA_MAX_AIMOR_BYTES` (default 5 GiB) all together. Nothing is kept on a failure.
+- `GET /v1/frame/release` → the newest frame app build, see [Frame app releases](#frame-app-releases).
 
 Frame settings object (every field optional; missing = keep the frame's own config):
 
@@ -214,6 +217,25 @@ The hub does not check the RSA signature itself.
   `cache-control: public, max-age=31536000, immutable`, `X-Content-Type-Options: nosniff` and a sandboxing CSP (so a
   file can never run as a page on the hub's origin). 404 `not_found` for an unknown key. 300 per hour per address,
   then 429 `rate_limited`.
+
+## Frame app releases
+
+CI builds and signs the frame APK, sends it with `PUT /v1/updates/assets/{key}` (content type
+`application/vnd.android.package-archive`), then records it as a release. The frame checks for a newer build, downloads
+it and checks its SHA-256; a root script on the device installs it. Android refuses an APK signed with a different key
+or a lower `versionCode`, so the hub doesn't look inside the APK.
+
+- `POST /v1/frame/releases` (publisher) `{versionCode, versionName, key}` → 201 with the release (same shape as below).
+  `key` is the asset's lower-case hex SHA-256.
+  - 400 `bad_key` (not 64 lower-case hex); `unknown_asset` (the hub hasn't been sent that file).
+    409 `not_newer` if `versionCode` isn't greater than every stored release's. 422 `invalid_request` for
+    `versionCode` not in 1..2100000000, `versionName` empty or over 40 characters, or a missing field.
+  - Releases are immutable. The hub doesn't read the APK, so `versionCode` must be the one built into it (CI posts what
+    Gradle wrote). To roll back, have CI rebuild the old code: a new run gives it a new, higher versionCode. Re-posting an
+    old APK under a higher number can't work: the frame downloads it, and Android refuses it as a downgrade.
+- `GET /v1/frame/release` (frame) → the release with the highest `versionCode`, `Cache-Control: no-store`:
+  `{versionCode, versionName, sha256, size, url}`. `sha256` is the asset key, `size` its length in bytes, `url` the
+  hub-relative `/v1/updates/assets/<sha256>` (public, see above). 204 when nothing has been released.
 
 ## Feedback agent
 

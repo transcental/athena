@@ -112,3 +112,40 @@ test('companion-ota.yml: only the iOS publish gets the Apple team ID (it is part
   assert.equal(steps.length, 1);
   assert.match(steps[0]!, /--platform ios/);
 });
+
+// frame-release.yml signs the frame app and publishes it to the hub: one job, every step that sees a secret is
+// gated on a real build, and nothing is uploaded as an artifact, not even test builds
+const FRAME_SECRETS = /secrets\.(ATHENA_API_URL|ATHENA_UPDATES_\w+|FRAME_KEYSTORE_\w+)\b(?!\s*!=\s*'')/;
+
+test('frame-release.yml: the hub URL, token and release key are used only by release steps', () => {
+  const yml = read('frame-release.yml');
+  assert.deepEqual([...jobs(yml).keys()], ['build']);
+  assert.ok(!FRAME_SECRETS.test(yml.slice(0, yml.indexOf('\njobs:'))), 'no secrets in workflow-level env');
+  const { jobEnv, steps } = parse(yml);
+  assert.ok(steps.length >= 5, 'found the steps');
+  assert.ok(!FRAME_SECRETS.test(jobEnv), 'job-level env must not carry secrets');
+  for (const step of steps) {
+    if (!FRAME_SECRETS.test(step)) continue;
+    assert.match(step, GATED, `step "${step.split('\n')[0]}" uses a secret without checking steps.mode.outputs.release`);
+  }
+});
+
+test('frame-release.yml: releases only from main (pushes or manual runs there)', () => {
+  const mode = parse(read('frame-release.yml')).steps.find((s) => s.includes('id: mode'));
+  assert.ok(mode, 'has a "Decide what to build" step');
+  assert.match(mode, /WANTED: \$\{\{ github\.ref == 'refs\/heads\/main' && \(github\.event_name == 'workflow_dispatch' \|\| github\.event_name == 'push'\) \}\}/);
+});
+
+test('frame-release.yml: no artifacts', () => {
+  assert.ok(!/actions\/(upload|download)-artifact/.test(read('frame-release.yml')));
+});
+
+test('frame-release.yml: publishes the APK straight from the build output, after checking its signature', () => {
+  const steps = parse(read('frame-release.yml')).steps;
+  const at = (text: string) => steps.findIndex((s) => s.includes(text));
+  const publish = steps[at('publish-frame-release.py')];
+  assert.ok(publish, 'has the publish step');
+  assert.match(publish, /\n {8}if: steps\.mode\.outputs\.release == 'true'/);
+  assert.match(publish, /app\/build\/outputs\/apk\/release\/app-release\.apk/);
+  assert.ok(at('apksigner') >= 0 && at('apksigner') < at('publish-frame-release.py'), 'checks the signature first');
+});

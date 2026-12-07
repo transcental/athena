@@ -199,6 +199,13 @@ class PublishUpdate(BaseModel):
     signature: str = Field(max_length=4096)
 
 
+class PublishFrameRelease(BaseModel):
+    # Android's own ceiling for versionCode
+    versionCode: int = Field(gt=0, le=2_100_000_000)
+    versionName: str = Field(min_length=1, max_length=40)
+    key: str = Field(max_length=100)
+
+
 class FeedbackStatus(BaseModel):
     status: str = Field(pattern="^(triaged|building|shipped|declined)$")
     note: str | None = Field(default=None, max_length=300)
@@ -1012,6 +1019,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row is None or not (dirs["updates"] / key).exists():
             raise HTTPException(404, "not_found")
         return FileResponse(dirs["updates"] / key, media_type=row["content_type"], headers=UPDATE_FILE_HEADERS)
+
+    # ---- Frame app releases ---------------------------------------------------------
+
+    def newest_frame_release(c) -> dict | None:
+        row = c.execute("SELECT r.version_code, r.version_name, r.asset_key, a.size FROM frame_releases r"
+                        " JOIN update_assets a ON a.key = r.asset_key ORDER BY r.version_code DESC LIMIT 1").fetchone()
+        if row is None:
+            return None
+        return {"versionCode": row["version_code"], "versionName": row["version_name"], "sha256": row["asset_key"],
+                "size": row["size"], "url": f"/v1/updates/assets/{row['asset_key']}"}
+
+    @app.post("/v1/frame/releases", status_code=201)
+    def publish_frame_release(body: PublishFrameRelease, client=Depends(require("updates:publish"))):
+        """A frame APK CI built and signed, already sent with PUT /v1/updates/assets. Android itself refuses an APK signed
+        with another key or a downgrade, so the hub only checks that it has the file and that the version goes up."""
+        if not UPDATE_KEY_RE.fullmatch(body.key):
+            raise HTTPException(400, "bad_key")
+        with db.closing(conn()) as c, db.transaction(c):
+            if c.execute("SELECT 1 FROM update_assets WHERE key = ?", (body.key,)).fetchone() is None or not (dirs["updates"] / body.key).exists():
+                raise HTTPException(400, "unknown_asset")
+            newest = c.execute("SELECT max(version_code) FROM frame_releases").fetchone()[0]
+            if newest is not None and body.versionCode <= newest:
+                raise HTTPException(409, "not_newer")
+            c.execute("INSERT INTO frame_releases (version_code, version_name, asset_key, created_at) VALUES (?,?,?,?)",
+                      (body.versionCode, body.versionName, body.key, auth.iso(auth.now())))
+            auth.audit(c, client["id"], "frame_release", str(body.versionCode))
+            return newest_frame_release(c)
+
+    @app.get("/v1/frame/release")
+    def frame_release(client=Depends(require("release:read"))):
+        with db.closing(conn()) as c:
+            release = newest_frame_release(c)
+        if release is None:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        return JSONResponse(release, headers={"Cache-Control": "no-store"})
 
     # ---- Admin (an admin person's phone or browser) ---------------------------------
 

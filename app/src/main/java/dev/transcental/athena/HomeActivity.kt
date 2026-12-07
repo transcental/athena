@@ -49,6 +49,8 @@ class HomeActivity : Activity() {
     private val inboxThread = Executors.newSingleThreadExecutor()
     /** AiMOR uploads can take minutes, so they get a thread of their own rather than holding up the album. */
     private val aimorThread = Executors.newSingleThreadScheduledExecutor()
+    /** Its own thread, so downloading an update never holds up the dashboard's data. */
+    private val updates = Executors.newSingleThreadScheduledExecutor()
 
     private lateinit var configFile: File
     /** The pushed config.json; [config] is this with the hub's frame settings laid over it. */
@@ -65,6 +67,7 @@ class HomeActivity : Activity() {
     private lateinit var aimorSync: AimorSync
     /** elapsedRealtime of the last AiMOR run; [aimorThread] only. */
     private var lastAimor = 0L
+    private lateinit var updater: Updater
 
     /** SHA-1s of photos already shown straight from Quick Share, so the album copy isn't pushed to the front again. */
     private val sharedShown = HashSet<String>()
@@ -95,6 +98,7 @@ class HomeActivity : Activity() {
     private var lastFactory = 0L
     private var lastSettings = 0L
     private var lastHubCalendar = 0L
+    private var lastUpdateCheck = 0L
 
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.UK)
     private val shortDate = DateTimeFormatter.ofPattern("EEE d MMM", Locale.UK)
@@ -112,6 +116,7 @@ class HomeActivity : Activity() {
         inbox = Inbox(filesDir, { file, sha1, from -> main.post { showShared(file, sha1, from) } }, { type, name -> main.post { codeUsed(type, name) } })
         hub = Hub(filesDir)
         aimorSync = AimorSync(cacheFile = File(File(filesDir, "state"), "aimor-sha1.json"))
+        updater = Updater(filesDir)
         reloadConfig()
 
         slides = arrayOf(findViewById(R.id.slideA), findViewById(R.id.slideB))
@@ -126,6 +131,7 @@ class HomeActivity : Activity() {
         net.scheduleWithFixedDelay({ safely("data tick") { dataTick() } }, 0, 20, TimeUnit.SECONDS)
         photosNet.scheduleWithFixedDelay({ safely("photo tick") { photoTick() } }, 2, 60, TimeUnit.SECONDS)
         aimorThread.scheduleWithFixedDelay({ safely("aimor tick") { aimorTick() } }, 3, 1, TimeUnit.MINUTES)
+        updates.scheduleWithFixedDelay({ safely("update tick") { updateTick() } }, 10, 60, TimeUnit.SECONDS)
         inboxThread.execute { inbox.run({ config }, ::clockValid) }
         startLightSensor()
         minuteTick.run()
@@ -140,6 +146,7 @@ class HomeActivity : Activity() {
         aimorThread.shutdownNow()
         decoder.shutdownNow()
         inboxThread.shutdownNow()
+        updates.shutdownNow()
         super.onDestroy()
     }
 
@@ -239,6 +246,17 @@ class HomeActivity : Activity() {
                 }
                 refreshText()
             }
+        }
+    }
+
+    /** Soon after start, then every 30 minutes; see [Updater]. */
+    private fun updateTick() {
+        val c = baseConfig
+        if (!clockValid() || !c.hasHub) return
+        val now = SystemClock.elapsedRealtime()
+        if (due(lastUpdateCheck, 1800, now)) {
+            updater.check(c)
+            lastUpdateCheck = now
         }
     }
 
@@ -949,6 +967,7 @@ class HomeActivity : Activity() {
             "hub inbox: ${if (c.hasHub) (if (inbox.connected) "connected" else "not connected") else "not set up"}, error: ${inbox.lastError ?: "none"}",
             "hub calendar: ${if (c.hasHub) "last sync ${ago(hub.calendarSync)}, ${hub.events.size} events from ${hub.calendarPeople} people" else "not set up"}, error: ${hub.calendarError ?: "none"}",
             "aimor to hub: ${aimorDiagnostics(c)}, error: ${aimorSync.lastError ?: "none"}",
+            updateDiagnostics(c),
             "light sensor: ${lightDiagnostics()}",
             "memory: ${(rt.totalMemory() - rt.freeMemory()) / 1048576} MiB used of ${rt.maxMemory() / 1048576} MiB",
             "",
@@ -976,6 +995,13 @@ class HomeActivity : Activity() {
             else -> "not dark (or no reading for 3 h)"
         }
         return "${sensor.name}, $reading, $state"
+    }
+
+    private fun updateDiagnostics(c: Config): String {
+        val running = "running ${BuildConfig.VERSION_CODE}"
+        if (!c.hasHub) return "update: $running, not set up (no hub)"
+        val newest = updater.newest?.let { "${it.versionCode} (${it.versionName})" } ?: "none seen"
+        return "update: $running, newest $newest, ${updater.state}, last check ${ago(updater.lastCheck)}, error: ${updater.lastError ?: "none"}"
     }
 
     /** Where each frame setting came from: the hub (admins, via the web dashboard) or config.json. */
