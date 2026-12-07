@@ -111,6 +111,8 @@ MIGRATIONS = [
     ALTER TABLE people ADD COLUMN immich_key_alerted_at TEXT;
     ALTER TABLE photos ADD COLUMN immich_uploader TEXT;
     """,
+    # When a refused personal key was last tried, so it can be checked again now and then
+    "ALTER TABLE people ADD COLUMN immich_key_checked_at TEXT;",
 ]
 
 

@@ -469,10 +469,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/healthz")
     def healthz():
         with db.closing(conn()) as c:
-            pending = c.execute("SELECT count(*), min(received_at) FROM photos WHERE immich_status = 'pending'").fetchone()
+            pending = c.execute("SELECT count(*) FROM photos WHERE immich_status = 'pending'").fetchone()[0]
+            since = c.execute(immich.OLDEST_PENDING).fetchone()[0]
             failed = c.execute("SELECT count(*) FROM photos WHERE immich_status = 'failed'").fetchone()[0]
-        oldest = int((auth.now() - datetime.fromisoformat(pending[1])).total_seconds() // 60) if pending[1] else 0
-        return {"ok": True, "pendingImmich": pending[0], "failedImmich": failed, "oldestPendingMinutes": oldest}
+        oldest = int((auth.now() - datetime.fromisoformat(since)).total_seconds() // 60) if since else 0
+        return {"ok": True, "pendingImmich": pending, "failedImmich": failed, "oldestPendingMinutes": oldest}
 
     @app.get("/p")
     def visitor_page():
@@ -639,12 +640,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"available": settings.personal_keys_enabled, "set": is_set,
                 "status": "rejected" if is_set and row[1] == "rejected" else "ok"}
 
-    def key_changed(c, person_id) -> None:
-        """A new key, or none: the person's photos waiting on a refused or unreadable key may go straight away."""
-        c.execute("UPDATE people SET immich_key_status = NULL, immich_key_alerted_at = NULL WHERE id = ?", (person_id,))
-        c.execute("UPDATE photos SET next_attempt_at = NULL, attempts = 0 WHERE person_id = ? AND immich_status = 'pending'"
-                  " AND last_error IN ('personal_key_rejected', 'personal_key_unreadable')", (person_id,))
-
     @app.get("/v1/me")
     def me(client=Depends(require("me"))):
         with db.closing(conn()) as c:
@@ -681,7 +676,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sealed = secretbox.encrypt(settings.secrets_key, key)
         with db.closing(conn()) as c, db.transaction(c):
             c.execute("UPDATE people SET immich_key_enc = ? WHERE id = ?", (sealed, client["person_id"]))
-            key_changed(c, client["person_id"])
+            immich.key_changed(c, client["person_id"])
             auth.audit(c, client["id"], "immich_key_set", str(client["person_id"]))
             return {"immichKey": immich_key_state(c, client["person_id"])}
 
@@ -692,7 +687,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with db.closing(conn()) as c, db.transaction(c):
             if c.execute("UPDATE people SET immich_key_enc = NULL WHERE id = ? AND immich_key_enc IS NOT NULL",
                          (client["person_id"],)).rowcount:
-                key_changed(c, client["person_id"])
+                immich.key_changed(c, client["person_id"])
                 auth.audit(c, client["id"], "immich_key_clear", str(client["person_id"]))
         return Response(status_code=204)
 

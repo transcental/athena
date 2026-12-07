@@ -17,6 +17,15 @@ from .notify import alert
 log = logging.getLogger("athena.immich")
 BACKOFF = [5, 15, 60, 300, 900]
 MAX_ATTEMPTS = 20
+# A photo whose sender's own key can't be read waits this long between looks. It never counts as an attempt.
+KEY_WAIT = timedelta(minutes=15)
+# A refused key is checked again this often, in case the refusal was a passing one
+KEY_RECHECK = timedelta(hours=6)
+# SQL (photos p LEFT JOIN people pe): waiting on someone's own key, not on Immich
+WAITING_ON_KEY = ("(coalesce(p.last_error, '') IN ('personal_key_rejected', 'personal_key_unreadable')"
+                  " OR (pe.immich_key_enc IS NOT NULL AND pe.immich_key_status IS 'rejected'))")
+OLDEST_PENDING = ("SELECT min(p.received_at) FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
+                  f" WHERE p.immich_status = 'pending' AND NOT {WAITING_ON_KEY}")
 
 
 class Permanent(Exception):
@@ -72,7 +81,7 @@ async def check_key(settings, key: str, transport=None) -> None:
             return body
 
         user = await get("/api/users/me", "invalid_key")
-        album = await get(f"/api/albums/{settings.immich_album_id}?withoutAssets=true", "album_not_shared")
+        album = await get(f"/api/albums/{settings.immich_album_id}", "album_not_shared")
     if not can_add(user.get("id"), album):
         raise KeyCheck("album_not_shared_as_editor")
 
@@ -80,13 +89,11 @@ async def check_key(settings, key: str, transport=None) -> None:
 def can_add(user_id, album: dict) -> bool:
     if not user_id:
         return False
-    owner = album.get("ownerId") or (album.get("owner") or {}).get("id")
-    if owner == user_id:
-        return True
     for member in album.get("albumUsers") or []:
-        if isinstance(member, dict) and (member.get("user") or {}).get("id") == user_id and member.get("role") == "editor":
+        if isinstance(member, dict) and (member.get("user") or {}).get("id") == user_id and member.get("role") in ("owner", "editor"):
             return True
-    return False
+    # Immich before v3 names the owner outside albumUsers
+    return user_id == (album.get("ownerId") or (album.get("owner") or {}).get("id"))
 
 
 async def worker(settings, db_path: Path, stop: asyncio.Event) -> None:
@@ -116,7 +123,10 @@ def claim(db_path: Path):
             "SELECT p.*, pe.immich_key_enc FROM photos p LEFT JOIN people pe ON pe.id = p.person_id"
             " WHERE p.immich_status = 'pending' AND p.original_path IS NOT NULL"
             " AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= ?) AND (p.lease_until IS NULL OR p.lease_until < ?)"
-            " ORDER BY p.seq LIMIT 1", (t, t)).fetchone()
+            # Photos of someone whose key Immich refused wait until it is replaced, removed or works again
+            " AND (pe.immich_key_enc IS NULL OR pe.immich_key_status IS NOT 'rejected')"
+            # A photo that got the key refused goes last, so if it is the photo's fault the others still get through
+            " ORDER BY p.last_error IS 'personal_key_rejected', p.seq LIMIT 1", (t, t)).fetchone()
         if row:
             conn.execute("UPDATE photos SET lease_until = ? WHERE id = ?", (iso(now() + timedelta(minutes=5)), row["id"]))
         return row
@@ -131,6 +141,7 @@ def uploader_of(row) -> str:
 
 
 async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.Event | None = None) -> None:
+    await recheck_keys(settings, db_path, transport)
     async with client_for(settings.immich_upload_key, transport) as household:
         while (stop is None or not stop.is_set()) and (row := claim(db_path)) is not None:
             uploader = uploader_of(row)
@@ -150,14 +161,7 @@ async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.
                     except secretbox.Unreadable:
                         raise PersonalKeyUnreadable() from None
                     async with client_for(key, transport) as personal:
-                        try:
-                            asset_id = await send(personal, settings, db_path, row, asset_id, uploader)
-                        except NoPermission:
-                            raise PersonalKeyRejected() from None
-                        except httpx.HTTPStatusError as exc:
-                            if exc.response.status_code in (401, 403):
-                                raise PersonalKeyRejected() from None
-                            raise
+                        asset_id = await send_as_person(personal, settings, db_path, row, asset_id, uploader)
                 else:
                     asset_id = await send(household, settings, db_path, row, asset_id, uploader)
                 with db.closing(db.connect(db_path)) as conn:
@@ -165,28 +169,70 @@ async def upload_pending(settings, db_path: Path, transport=None, stop: asyncio.
                                  " last_error=NULL WHERE id=?", (asset_id, iso(now()), row["id"]))
                 log.info(json.dumps({"event": "immich_uploaded", "photo": row["id"]}))
             except Exception as exc:
+                if isinstance(exc, (PersonalKeyRejected, PersonalKeyUnreadable)):
+                    # Nothing wrong with the photo: it waits for the key, and this doesn't count towards giving up on it
+                    await key_failed(settings, db_path, row, exc)
+                    continue
                 attempts = row["attempts"] + 1
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                rejected = isinstance(exc, PersonalKeyRejected)
-                if rejected:
-                    code = "personal_key_rejected"
-                elif isinstance(exc, PersonalKeyUnreadable):
-                    code = "personal_key_unreadable"
-                else:
-                    code = status or type(exc).__name__
-                # 4xx other than timeouts and rate limits, a missing file, or too many tries: give up on this photo.
-                # Never for a person's key Immich turned away: their photos wait until they set a new key or remove it.
-                permanent = not rejected and (isinstance(exc, (Permanent, FileNotFoundError))
-                                              or (status and 400 <= status < 500 and status not in (408, 429))
-                                              or attempts >= MAX_ATTEMPTS)
+                code = status or type(exc).__name__
+                # 4xx other than timeouts and rate limits, a missing file, or too many tries: give up on this photo
+                refused = isinstance(exc, (Permanent, FileNotFoundError)) or (status and 400 <= status < 500 and status not in (408, 429))
+                permanent = refused or attempts >= MAX_ATTEMPTS
                 with db.closing(db.connect(db_path)) as conn:
                     conn.execute("UPDATE photos SET attempts=?, next_attempt_at=?, lease_until=NULL, last_error=?, immich_status=? WHERE id=?",
                                  (attempts, iso(now() + timedelta(seconds=BACKOFF[min(attempts, len(BACKOFF)) - 1])), str(code)[:40],
                                   "failed" if permanent else "pending", row["id"]))
                 log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": str(code)[:40], "permanent": bool(permanent)}))
-                if rejected:
-                    await key_rejected(settings, db_path, row)
-                return
+                # One person's account refusing a photo says nothing about anyone else's; anything else may be Immich itself
+                if not (row["immich_key_enc"] and refused):
+                    return
+
+
+async def key_failed(settings, db_path: Path, row, exc: Exception) -> None:
+    rejected = isinstance(exc, PersonalKeyRejected)
+    code = "personal_key_rejected" if rejected else "personal_key_unreadable"
+    with db.closing(db.connect(db_path)) as conn:
+        conn.execute("UPDATE photos SET next_attempt_at=?, lease_until=NULL, last_error=? WHERE id=?",
+                     (iso(now() + KEY_WAIT), code, row["id"]))
+        if rejected:
+            # The album add may have failed because the asset was deleted since, so the next try starts from the upload
+            conn.execute("UPDATE photos SET immich_asset_id=NULL, immich_uploader=NULL WHERE id=?", (row["id"],))
+    log.warning(json.dumps({"event": "immich_failed", "photo": row["id"], "error": code, "permanent": False}))
+    if rejected:
+        await key_rejected(settings, db_path, row)
+
+
+def key_changed(conn, person_id) -> None:
+    """A person set a new key or removed theirs: forget that the old one was refused, and retry their photos that were
+    waiting on it or failed because of it."""
+    conn.execute("UPDATE people SET immich_key_status = NULL, immich_key_alerted_at = NULL, immich_key_checked_at = NULL"
+                 " WHERE id = ?", (person_id,))
+    conn.execute("UPDATE photos SET immich_status = 'pending', next_attempt_at = NULL, attempts = 0, last_error = NULL"
+                 " WHERE person_id = ? AND original_path IS NOT NULL AND ("
+                 " (immich_status IN ('pending', 'failed') AND last_error IN ('personal_key_rejected', 'personal_key_unreadable'))"
+                 " OR (immich_status = 'failed' AND last_error IN ('401', '403', 'NoPermission')))", (person_id,))
+
+
+async def recheck_keys(settings, db_path: Path, transport=None) -> None:
+    """Tries refused keys again every few hours: a 401 or 403 can come from a proxy, or the album be shared again."""
+    with db.closing(db.connect(db_path)) as conn:
+        people = conn.execute("SELECT id, immich_key_enc FROM people WHERE immich_key_status = 'rejected' AND immich_key_enc IS NOT NULL"
+                              " AND (immich_key_checked_at IS NULL OR immich_key_checked_at <= ?)", (iso(now() - KEY_RECHECK),)).fetchall()
+    for person in people:
+        with db.closing(db.connect(db_path)) as conn:
+            conn.execute("UPDATE people SET immich_key_checked_at = ? WHERE id = ?", (iso(now()), person["id"]))
+        try:
+            await check_key(settings, secretbox.decrypt(settings.secrets_key, person["immich_key_enc"]), transport)
+        except Exception as exc:
+            log.info(json.dumps({"event": "immich_key_recheck", "person": person["id"], "error": getattr(exc, "code", type(exc).__name__)}))
+            continue
+        with db.closing(db.connect(db_path)) as conn, db.transaction(conn):
+            # immich_key_alerted_at stays, so a key that passes the check but can't upload doesn't alert every time
+            if conn.execute("UPDATE people SET immich_key_status = NULL WHERE id = ? AND immich_key_enc = ?",
+                            (person["id"], person["immich_key_enc"])).rowcount:
+                conn.execute("UPDATE photos SET next_attempt_at = NULL WHERE person_id = ? AND immich_status = 'pending'"
+                             " AND last_error = 'personal_key_rejected'", (person["id"],))
 
 
 async def key_rejected(settings, db_path: Path, row) -> None:
@@ -197,7 +243,8 @@ async def key_rejected(settings, db_path: Path, row) -> None:
                               (row["person_id"], row["immich_key_enc"])).fetchone()
         if person is None:
             return
-        conn.execute("UPDATE people SET immich_key_status = 'rejected' WHERE id = ?", (row["person_id"],))
+        conn.execute("UPDATE people SET immich_key_status = 'rejected', immich_key_checked_at = ? WHERE id = ?",
+                     (iso(now()), row["person_id"]))
         last = person["immich_key_alerted_at"]
         if last and now() - datetime.fromisoformat(last) < timedelta(hours=12):
             return
@@ -212,6 +259,26 @@ async def key_rejected(settings, db_path: Path, row) -> None:
 async def send(client, settings, db_path: Path, row, asset_id: str | None, uploader: str) -> str:
     asset_id = asset_id or await upload(client, settings, db_path, row, uploader)
     await add_to_album(client, settings, asset_id)
+    return asset_id
+
+
+async def send_as_person(client, settings, db_path: Path, row, asset_id: str | None, uploader: str) -> str:
+    """send(), telling a refusal of the person's key or account apart from a problem with the photo."""
+    try:
+        asset_id = asset_id or await upload(client, settings, db_path, row, uploader)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            raise PersonalKeyRejected() from None
+        raise
+    try:
+        await add_to_album(client, settings, asset_id)
+    except NoPermission:
+        raise PersonalKeyRejected() from None
+    except httpx.HTTPStatusError as exc:
+        # Immich answers 400 ("not found or no access") when the album isn't shared with them, or only to view
+        if exc.response.status_code in (400, 401, 403):
+            raise PersonalKeyRejected() from None
+        raise
     return asset_id
 
 
@@ -242,7 +309,8 @@ async def add_to_album(client, settings, asset_id: str) -> None:
 
 async def maybe_alert(settings, db_path: Path, last_alert):
     with db.closing(db.connect(db_path)) as conn:
-        oldest = conn.execute("SELECT min(received_at) FROM photos WHERE immich_status='pending'").fetchone()[0]
+        # Not photos waiting on someone's own key: Immich is fine, and a refused key has its own alert
+        oldest = conn.execute(OLDEST_PENDING).fetchone()[0]
     if not oldest or (now() - datetime.fromisoformat(oldest)) < timedelta(hours=1):
         return last_alert
     if last_alert and now() - last_alert < timedelta(hours=12):

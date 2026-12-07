@@ -80,27 +80,30 @@ Needs `ATHENA_SECRETS_KEY`, a Fernet key (`python -c 'from cryptography.fernet i
 as well as the Immich settings. Keys are stored encrypted with it (`people.immich_key_enc`) and are never returned,
 logged or put in an error. The hub refuses to start if `ATHENA_SECRETS_KEY` is set but isn't a Fernet key. Changing it
 makes the stored keys unreadable: photos from those people then wait with `last_error` `personal_key_unreadable`
-(retried with the usual backoff, then failed after 20 tries; never sent with the household key instead) until they
-set their key again.
+(looked at every 15 minutes, never given up on, never sent with the household key instead) until they set their key
+again or remove it.
 
 - `PUT /v1/me/immich-key` (phone, browser) `{key}` → `{immichKey: {available, set, status}}`. After trimming, the key
   must be 1–200 printable ASCII characters with no spaces, else 422 `invalid_key` (checked before the rate limit).
   The hub then checks it with Immich, with a 10 s timeout: `GET /api/users/me` must answer 200, and
-  `GET /api/albums/<household album>?withoutAssets=true` must answer 200 with that user as the album's owner or as an
-  `editor` in `albumUsers` (a viewer can't add photos).
+  `GET /api/albums/<household album>` must answer 200 with that user as `owner` or `editor` in `albumUsers`, or as the
+  album's `ownerId` / `owner.id` on older Immich (a viewer can't add photos).
   - 422 `invalid_key` (Immich refused the key), `album_not_shared` (the key can't see the album),
     `album_not_shared_as_editor` (it can see it but can't add to it). 502 `immich_unreachable` (Immich down or 5xx).
   - 400 `no_person` for a client without a person. 503 `not_configured` without `ATHENA_SECRETS_KEY` or Immich.
   - 10 checks per hour per client, then 429 `rate_limited`.
 - `DELETE /v1/me/immich-key` (phone, browser) → 204. 400 `no_person` for a client without a person.
-- Saving a new key or removing it clears a `rejected` status, and the person's photos that were waiting on their key
-  are tried again straight away (with the new key, or the household key after removal).
+- Saving a new key or removing it clears a `rejected` status, and the person's photos that were waiting on their key,
+  or failed because of it and still have their original, are tried again straight away (with the new key, or the
+  household key after removal).
 
 The key needs the Immich permissions `user.read`, `album.read`, `asset.upload` and `albumAsset.create` (or all).
 Only the first two can be checked when it is set. If Immich later turns the key away (401/403 on the upload or album
-add, or `no_permission` from the album add: limited permissions, a revoked key, a role changed to viewer), the photo is
-not failed and not sent with the household key: it stays pending with `last_error` `personal_key_rejected` and the
-usual backoff, the person's `immichKey.status` becomes `rejected`, and Amber gets one Signal alert per person per 12 h
+add, or 400 or `no_permission` from the album add: limited permissions, a revoked key, a role changed to viewer), the
+photo is not failed and not sent with the household key: it stays pending with `last_error` `personal_key_rejected`
+(not counted towards the 20 tries), and that person's other photos wait with it while everyone else's carry on. The
+hub checks a refused key again every 6 hours and carries on if it passes. Photos waiting on a personal key are left out
+of the "photos not reaching Immich" alert and of `/healthz` `oldestPendingMinutes`. The person's `immichKey.status` becomes `rejected`, and Amber gets one Signal alert per person per 12 h
 (naming the person id only).
 
 Each photo records which key uploaded its Immich asset (`immich_uploader`: `household`, or the person and a hash of
