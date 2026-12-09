@@ -759,14 +759,7 @@ class HomeActivity : Activity() {
         item(config.zoneLabel.uppercase(Locale.UK), there.format(timeFmt) + if (there.toLocalDate() != now.toLocalDate()) " " + there.format(dayFmt) else "")
         ha.humidity?.value?.let { item("", "${it.roundToInt()}%", R.drawable.ic_water_drop) }
         ha.weather?.condition?.let { item("", conditionName(it), weatherIcon(it, now.hour)) }
-        factory.stats?.let { f ->
-            val parts = listOfNotNull(
-                if (f.working > 0) "${f.working} running" else null,
-                if (f.waiting > 0) "${f.waiting} waiting" else null,
-            ).ifEmpty { listOf("all idle") }
-            item("AGENTS", parts.joinToString(", "))
-            if (f.windows.isNotEmpty()) item("CLAUDE", f.windows.joinToString("  ") { "${it.label} ${it.usedPct}%" })
-        }
+        // The agents and Claude usage stay on the dashboard, not over the photos
     }
 
     private fun overlayText(value: String, size: Float, alpha: Float) = TextView(this).apply {
