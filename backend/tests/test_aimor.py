@@ -1173,3 +1173,29 @@ def test_migration_adds_the_frame_scope_and_keeps_the_rest(tmp_path, monkeypatch
         after = {r["id"]: json.loads(r["scopes"]) for r in c.execute("SELECT id, scopes FROM clients")}
     assert after == {"frame": ["inbox:read", "settings:read", "aimor:write"], "frame-extra": ["inbox:read", "release:read", "aimor:write"],
                      "frame-has-it": ["aimor:write", "inbox:read"], "phone": ["me"]}
+
+
+def test_admins_hear_about_new_aimor_photos_but_not_the_first_report(hub, frame, monkeypatch):
+    sent = []
+
+    async def fake_alert(settings, title, message):
+        sent.append((title, message))
+        return True
+
+    monkeypatch.setattr("athena_hub.app.alert", fake_alert)
+    a, b, c = (jpeg_bytes((40 + i, 30)) for i in range(3))
+    report(hub, frame, ("a.jpg", a), ("b.jpg", b))
+    assert sent == []
+    report(hub, frame, ("a.jpg", a), ("b.jpg", b))
+    assert sent == []
+    report(hub, frame, ("a.jpg", a), ("b.jpg", b), ("c.jpg", c))
+    assert len(sent) == 1 and sent[0][0] == "athena: new photos in AiMOR"
+    assert sent[0][1].startswith("1 new photo in the frame's AiMOR app.") and "/dashboard" in sent[0][1]
+    # The file name stays out of the message; nothing new, nothing sent
+    assert "c.jpg" not in sent[0][1]
+    report(hub, frame, ("b.jpg", b))
+    report(hub, frame)
+    assert len(sent) == 1
+    # Once AiMOR has been emptied, refilling it is news, not a first report
+    report(hub, frame, ("a.jpg", a), ("c.jpg", c))
+    assert len(sent) == 2 and sent[1][1].startswith("2 new photos")

@@ -1453,10 +1453,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                              "events": events}, headers={"Cache-Control": "no-store"})
 
     @app.put("/v1/frame/aimor")
-    def frame_aimor_list(body: AimorList, client=Depends(require("aimor:write"))):
+    async def frame_aimor_list(body: AimorList, client=Depends(require("aimor:write"))):
         """The frame's full list of AiMOR photos. New ones are recorded; ones no longer listed are forgotten with their
         files, except those added to Immich, which keep their row (so the link stays) and lose only the files.
-        Returns the listed photos the hub has no original of, for the frame to upload."""
+        Returns the listed photos the hub has no original of, for the frame to upload. Admins hear about new ones."""
+        missing, added = await run_in_threadpool(reconcile_aimor, body)
+        # Not on the frame's first report, which lists everything already in AiMOR
+        if added:
+            notify_later("athena: new photos in AiMOR",
+                         f"{added} new photo{'s' if added != 1 else ''} in the frame's AiMOR app. To add them to Immich, use the "
+                         f"AiMOR tab on the dashboard: {settings.public_url}/dashboard")
+        return {"missing": missing}
+
+    def reconcile_aimor(body: AimorList) -> tuple[list[str], int]:
+        """(listed photos without an original here, how many are new since an earlier report)"""
         listed: dict[str, AimorItem] = {}
         for item in body.items:
             if item.bytes > settings.max_photo_bytes:
@@ -1466,6 +1476,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         gone: list[str] = []
         with db.closing(conn()) as c, db.transaction(c):
             stored = {r["sha1"]: r for r in c.execute("SELECT sha1, original_path, thumb_path, photo_id FROM aimor_photos")}
+            first = not stored and c.execute("SELECT 1 FROM settings WHERE key = 'aimor_reported'").fetchone() is None
+            if first:
+                c.execute("INSERT INTO settings (key, value, updated_at) VALUES ('aimor_reported', '1', ?)", (stamp,))
+            added = 0 if first else sum(1 for sha1 in listed if sha1 not in stored)
             for sha1, item in listed.items():
                 if sha1 in stored:
                     c.execute("UPDATE aimor_photos SET name = ? WHERE sha1 = ?", (aimor_name(item.name), sha1))
@@ -1484,7 +1498,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             have = dict(c.execute("SELECT sha1, original_path FROM aimor_photos WHERE original_path IS NOT NULL").fetchall())
         for path in gone:
             Path(path).unlink(missing_ok=True)
-        return {"missing": [sha1 for sha1 in listed if not (path := have.get(sha1)) or not Path(path).is_file()]}
+        return [sha1 for sha1 in listed if not (path := have.get(sha1)) or not Path(path).is_file()], added
 
     @app.put("/v1/frame/aimor/{sha1}", status_code=201)
     async def frame_aimor_upload(sha1: str, request: Request, response: Response, client=Depends(require("aimor:write"))):
