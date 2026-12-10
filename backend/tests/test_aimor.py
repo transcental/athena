@@ -1175,7 +1175,7 @@ def test_migration_adds_the_frame_scope_and_keeps_the_rest(tmp_path, monkeypatch
                      "frame-has-it": ["aimor:write", "inbox:read"], "phone": ["me"]}
 
 
-def test_admins_hear_about_new_aimor_photos_but_not_the_first_report(hub, frame, monkeypatch):
+def test_admins_hear_about_new_aimor_photos_but_not_the_first_report(hub, frame, web_settings, monkeypatch):
     sent = []
 
     async def fake_alert(settings, title, message):
@@ -1193,9 +1193,25 @@ def test_admins_hear_about_new_aimor_photos_but_not_the_first_report(hub, frame,
     assert sent[0][1].startswith("1 new photo in the frame's AiMOR app.") and "/dashboard" in sent[0][1]
     # The file name stays out of the message; nothing new, nothing sent
     assert "c.jpg" not in sent[0][1]
+    # Photos leaving and coming back (an emptied folder, a second frame, a flapping file) aren't news
     report(hub, frame, ("b.jpg", b))
     report(hub, frame)
-    assert len(sent) == 1
-    # Once AiMOR has been emptied, refilling it is news, not a first report
     report(hub, frame, ("a.jpg", a), ("c.jpg", c))
+    report(hub, make_token(web_settings, "frame", "second frame"), ("b.jpg", b))
+    assert len(sent) == 1
+    d, e = jpeg_bytes((60, 30)), jpeg_bytes((61, 30))
+    report(hub, frame, ("a.jpg", a), ("d.jpg", d), ("e.jpg", e))
     assert len(sent) == 2 and sent[1][1].startswith("2 new photos")
+
+
+def test_the_live_hubs_known_photos_are_not_news(tmp_path, monkeypatch):
+    path, migrations = tmp_path / "hub.db", db.MIGRATIONS
+    before = next(i for i, sql in enumerate(migrations) if "CREATE TABLE aimor_seen" in sql)
+    monkeypatch.setattr(db, "MIGRATIONS", migrations[:before])
+    db.migrate(path)
+    with db.closing(db.connect(path)) as c:
+        c.execute("INSERT INTO aimor_photos (sha1, name, bytes, reported_at) VALUES ('aa', 'a.jpg', 1, '2026-12-07')")
+    monkeypatch.setattr(db, "MIGRATIONS", migrations)
+    db.migrate(path)
+    with db.closing(db.connect(path)) as c:
+        assert [tuple(r) for r in c.execute("SELECT sha1, first_seen FROM aimor_seen")] == [("aa", "2026-12-07")]

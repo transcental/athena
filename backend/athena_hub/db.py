@@ -138,6 +138,12 @@ MIGRATIONS = [
     UPDATE passkeys SET user_handle = (SELECT webauthn_user_id FROM people WHERE people.id = passkeys.person_id) WHERE user_handle IS NULL;
     ALTER TABLE people ADD COLUMN merged_into INTEGER REFERENCES people(id);
     """,
+    # Every AiMOR photo the hub has seen, kept when it leaves the frame's list, so admins only hear about new ones.
+    # Starts with the photos the hub already knows about.
+    """
+    CREATE TABLE aimor_seen (sha1 TEXT PRIMARY KEY, first_seen TEXT NOT NULL);
+    INSERT OR IGNORE INTO aimor_seen (sha1, first_seen) SELECT sha1, reported_at FROM aimor_photos;
+    """,
 ]
 
 

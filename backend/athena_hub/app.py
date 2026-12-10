@@ -1476,10 +1476,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         gone: list[str] = []
         with db.closing(conn()) as c, db.transaction(c):
             stored = {r["sha1"]: r for r in c.execute("SELECT sha1, original_path, thumb_path, photo_id FROM aimor_photos")}
-            first = not stored and c.execute("SELECT 1 FROM settings WHERE key = 'aimor_reported'").fetchone() is None
-            if first:
-                c.execute("INSERT INTO settings (key, value, updated_at) VALUES ('aimor_reported', '1', ?)", (stamp,))
-            added = 0 if first else sum(1 for sha1 in listed if sha1 not in stored)
+            # New means never seen in any report, from any frame; the very first report only sets the baseline
+            seen = {r[0] for r in c.execute("SELECT sha1 FROM aimor_seen")}
+            added = sum(1 for sha1 in listed if sha1 not in seen) if seen else 0
+            c.executemany("INSERT OR IGNORE INTO aimor_seen (sha1, first_seen) VALUES (?, ?)", [(sha1, stamp) for sha1 in listed])
             for sha1, item in listed.items():
                 if sha1 in stored:
                     c.execute("UPDATE aimor_photos SET name = ? WHERE sha1 = ?", (aimor_name(item.name), sha1))

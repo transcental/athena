@@ -394,7 +394,9 @@ def test_cli_merge_drops_the_merged_persons_half_done_passkey_registrations(hub,
 
 def test_existing_passkeys_get_their_persons_user_handle(tmp_path, monkeypatch):
     path = tmp_path / "hub.db"
-    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:-1])
+    # Everything before the linking migration, wherever later ones put it in the list
+    before = next(i for i, sql in enumerate(db.MIGRATIONS) if "CREATE TABLE link_codes" in sql)
+    monkeypatch.setattr(db, "MIGRATIONS", db.MIGRATIONS[:before])
     db.migrate(path)
     with db.closing(db.connect(path)) as c, db.transaction(c):
         person = auth.create_person(c, "Amber")
