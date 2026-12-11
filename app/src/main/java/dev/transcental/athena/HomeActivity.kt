@@ -373,9 +373,9 @@ class HomeActivity : Activity() {
         val day = !night && !dashboardVisible
         findViewById<View>(R.id.overlay).visibility = if (day) View.VISIBLE else View.GONE
         findViewById<TextView>(R.id.place).visibility = if (day && !findViewById<TextView>(R.id.place).text.isNullOrEmpty()) View.VISIBLE else View.GONE
-        val card = day && calendarCardDue()
+        // Only when there's something coming up to show
+        val card = day && calendarCardDue() && renderCalendarCard(LocalDateTime.now())
         findViewById<View>(R.id.calendarCard).visibility = if (card) View.VISIBLE else View.GONE
-        if (card) renderCalendarCard(LocalDateTime.now())
         // INVISIBLE, not GONE, so the drift keeps its size
         findViewById<View>(R.id.nightBlock).visibility = if (dashboardVisible) View.INVISIBLE else View.VISIBLE
     }
@@ -393,24 +393,30 @@ class HomeActivity : Activity() {
     /** The rest of today, and in the evening the start of tomorrow, in the clock panel's style. */
     private var calendarCardKey: Any? = null
 
-    private fun renderCalendarCard(now: LocalDateTime) {
+    private var calendarCardHasEvents = false
+
+    /** Fills the card; returns whether it has anything to show (the rest of today, or tomorrow's start in the evening). */
+    private fun renderCalendarCard(now: LocalDateTime): Boolean {
         val card = findViewById<LinearLayout>(R.id.calendarCard)
         val events = agendaEvents()
         // Rebuilt only when what it shows can have changed, not on every slide
         val key = listOf(now.truncatedTo(java.time.temporal.ChronoUnit.MINUTES), events)
-        if (key == calendarCardKey && card.childCount > 0) return
+        if (key == calendarCardKey) return calendarCardHasEvents
         calendarCardKey = key
         card.removeAllViews()
         val today = now.toLocalDate()
         val todays = events.filter { it.end.isAfter(now) && it.start.toLocalDate() <= today }.take(4)
         val tomorrows = if (now.hour >= 12) events.filter { it.start.toLocalDate() == today.plusDays(1) }.take(4 - todays.size.coerceAtMost(2)) else emptyList()
-        card.addView(cardLabel("Today", 22f, 0.75f))
-        if (todays.isEmpty()) card.addView(cardLabel("Nothing else today", 26f, 0.85f, top = 10))
-        todays.forEach { card.addView(cardRow(it)) }
+        calendarCardHasEvents = todays.isNotEmpty() || tomorrows.isNotEmpty()
+        if (todays.isNotEmpty()) {
+            card.addView(cardLabel("Today", 22f, 0.75f))
+            todays.forEach { card.addView(cardRow(it)) }
+        }
         if (tomorrows.isNotEmpty()) {
-            card.addView(cardLabel("Tomorrow", 22f, 0.75f, top = 18))
+            card.addView(cardLabel("Tomorrow", 22f, 0.75f, top = if (todays.isEmpty()) 0 else 18))
             tomorrows.forEach { card.addView(cardRow(it)) }
         }
+        return calendarCardHasEvents
     }
 
     private fun cardRow(e: CalendarEvent): View = LinearLayout(this).apply {
