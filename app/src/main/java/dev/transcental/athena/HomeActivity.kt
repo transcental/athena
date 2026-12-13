@@ -76,6 +76,8 @@ class HomeActivity : Activity() {
     private val slideBitmaps = arrayOfNulls<Bitmap>(2)
     private var front = 0
     private var queue = ArrayDeque<Immich.Photo>()
+    /** What was shown, for swiping back and forward. */
+    private val history = SlideHistory<Immich.Photo>()
     private var preparing = false
     private var slidesShown = 0
     private var statsShown = false
@@ -287,10 +289,26 @@ class HomeActivity : Activity() {
 
     private fun nextSlide() {
         if (preparing) return
-        if (queue.isEmpty()) queue = ArrayDeque(allPhotos().shuffled())
-        val photo = queue.removeFirstOrNull()
+        history.removeIf { !it.file.exists() }  // photos that have left the album since
+        // After swiping back, forward retraces what was shown before going on with the shuffle
+        val photo = history.forward() ?: run {
+            if (queue.isEmpty()) queue = ArrayDeque(allPhotos().shuffled())
+            queue.removeFirstOrNull()?.also { history.push(it) }
+        }
         updateEmptyState()
         if (photo == null) return
+        showPhoto(photo)
+    }
+
+    /** The photo before the one on screen, from a swipe. */
+    private fun previousSlide() {
+        if (preparing) return
+        history.removeIf { !it.file.exists() }
+        val photo = history.back() ?: return
+        showPhoto(photo)
+    }
+
+    private fun showPhoto(photo: Immich.Photo) {
         preparing = true
         decoder.execute {
             val bmp = try {
@@ -992,7 +1010,11 @@ class HomeActivity : Activity() {
             }
 
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-                if (abs(vx) > abs(vy) && !dashboardVisible && !night) main.post(slideTick)
+                if (abs(vx) > abs(vy) && !dashboardVisible && !night) {
+                    // Finger moving left brings the next photo in, moving right the previous one; either way it gets a full slide
+                    if (vx < 0) nextSlide() else previousSlide()
+                    rescheduleSlides()
+                }
                 return true
             }
 
