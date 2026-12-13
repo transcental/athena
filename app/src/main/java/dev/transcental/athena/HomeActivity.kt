@@ -250,7 +250,8 @@ class HomeActivity : Activity() {
             main.post {
                 arrived.removeAll { it.sha1.isNotEmpty() && it.sha1 in sharedShown }
                 if (arrived.isNotEmpty()) {
-                    // Show new photos next, then carry on with the shuffle
+                    // Show new photos next, then carry on with the shuffle (not with photos swiped back past)
+                    history.dropAhead()
                     arrived.asReversed().forEach { queue.addFirst(it) }
                     if (!night && !dashboardVisible) main.post(slideTick)
                 }
@@ -287,8 +288,9 @@ class HomeActivity : Activity() {
         }
     }
 
-    private fun nextSlide() {
-        if (preparing) return
+    /** Returns whether a photo is on its way. */
+    private fun nextSlide(): Boolean {
+        if (preparing) return false
         history.removeIf { !it.file.exists() }  // photos that have left the album since
         // After swiping back, forward retraces what was shown before going on with the shuffle
         val photo = history.forward() ?: run {
@@ -296,19 +298,21 @@ class HomeActivity : Activity() {
             queue.removeFirstOrNull()?.also { history.push(it) }
         }
         updateEmptyState()
-        if (photo == null) return
-        showPhoto(photo)
+        if (photo == null) return false
+        showPhoto(photo, wentBack = false)
+        return true
     }
 
     /** The photo before the one on screen, from a swipe. */
-    private fun previousSlide() {
-        if (preparing) return
+    private fun previousSlide(): Boolean {
+        if (preparing) return false
         history.removeIf { !it.file.exists() }
-        val photo = history.back() ?: return
-        showPhoto(photo)
+        val photo = history.back() ?: return false
+        showPhoto(photo, wentBack = true)
+        return true
     }
 
-    private fun showPhoto(photo: Immich.Photo) {
+    private fun showPhoto(photo: Immich.Photo, wentBack: Boolean) {
         preparing = true
         decoder.execute {
             val bmp = try {
@@ -320,7 +324,7 @@ class HomeActivity : Activity() {
             main.post {
                 preparing = false
                 // Looked up now, not when the photo was queued, so places found since then show
-                if (bmp != null) showSlide(bmp, immich.placeOf(photo.id))
+                if (bmp != null) showSlide(bmp, immich.placeOf(photo.id)) else history.failed(wentBack)
             }
         }
     }
@@ -1012,8 +1016,7 @@ class HomeActivity : Activity() {
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
                 if (abs(vx) > abs(vy) && !dashboardVisible && !night) {
                     // Finger moving left brings the next photo in, moving right the previous one; either way it gets a full slide
-                    if (vx < 0) nextSlide() else previousSlide()
-                    rescheduleSlides()
+                    if (if (vx < 0) nextSlide() else previousSlide()) rescheduleSlides()
                 }
                 return true
             }

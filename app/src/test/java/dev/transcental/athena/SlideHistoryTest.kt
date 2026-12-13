@@ -47,4 +47,52 @@ class SlideHistoryTest {
         assertNull(h.forward())
         assertNull(SlideHistory<String>().back())
     }
+
+    @Test fun theSamePhotoTwiceDoesNotSendItBackInTime() {
+        val h = SlideHistory<String>()
+        listOf("x", "a", "b", "x").forEach(h::push)  // a small album comes round again
+        h.removeIf { false }
+        h.removeIf { it == "gone" }
+        assertNull(h.forward())
+        assertEquals("b", h.back())
+        h.removeIf { it == "a" }
+        assertEquals("x", h.back())
+        assertEquals("b", h.forward())
+        assertEquals("x", h.forward())
+        assertNull(h.forward())
+    }
+
+    @Test fun losingTheCurrentPhotoFallsBackToTheOneBefore() {
+        val h = SlideHistory<String>()
+        listOf("a", "b", "c").forEach(h::push)
+        h.back()  // at b
+        h.removeIf { it == "b" }
+        assertEquals("c", h.forward())
+        assertEquals("a", h.back())
+    }
+
+    @Test fun aPhotoThatWontShowIsSkipped() {
+        val h = SlideHistory<String>()
+        listOf("a", "b", "c").forEach(h::push)  // c failed after going forward: b is on screen
+        h.failed(wentBack = false)
+        assertEquals("a", h.back())
+        assertEquals("b", h.forward())
+        assertNull(h.forward())
+        h.push("d")
+        h.back()
+        h.back()  // a failed after going back: b is on screen
+        h.failed(wentBack = true)
+        assertNull(h.back())
+        assertEquals("d", h.forward())
+    }
+
+    @Test fun newPhotosCutInAfterGoingBack() {
+        val h = SlideHistory<String>()
+        listOf("a", "b", "c").forEach(h::push)
+        h.back()
+        h.dropAhead()
+        assertNull(h.forward())
+        h.push("new")
+        assertEquals("b", h.back())
+    }
 }

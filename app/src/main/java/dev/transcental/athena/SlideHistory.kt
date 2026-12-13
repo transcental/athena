@@ -22,10 +22,36 @@ class SlideHistory<T>(private val max: Int = 30) {
         at = shown.size - 1
     }
 
-    /** Photos that have left the album. */
+    /** Forgets what's ahead of the current photo, so the slideshow goes on with the shuffle (new photos, say). */
+    fun dropAhead() {
+        while (shown.size > at + 1) shown.removeAt(shown.size - 1)
+    }
+
+    /**
+     * The current photo couldn't be shown: forget it, and step to the one still on screen, which is the one
+     * before it after going forward ([wentBack] false) or the one after it after going back.
+     */
+    fun failed(wentBack: Boolean) {
+        if (at !in shown.indices) return
+        shown.removeAt(at)
+        if (!wentBack) at -= 1
+        at = at.coerceIn(-1, shown.size - 1)
+    }
+
+    /** Photos that have left the album. Positions count, not equality: the same photo can be in here twice. */
     fun removeIf(gone: (T) -> Boolean) {
-        val current = shown.getOrNull(at)
-        shown.removeAll(gone)
-        at = if (current != null && current in shown) shown.indexOf(current) else shown.size - 1
+        var newAt = at
+        var currentGone = false
+        val kept = ArrayList<T>()
+        for ((index, item) in shown.withIndex()) {
+            if (gone(item)) {
+                if (index < at) newAt -= 1 else if (index == at) currentGone = true
+            } else kept += item
+        }
+        if (kept.size == shown.size) return
+        shown.clear()
+        shown += kept
+        // If the current one went, the one before it stands in
+        at = (if (currentGone) newAt - 1 else newAt).coerceIn(-1, shown.size - 1)
     }
 }
