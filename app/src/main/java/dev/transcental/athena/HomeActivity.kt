@@ -512,6 +512,15 @@ class HomeActivity : Activity() {
         if (night) rescheduleSlides() else main.post(slideTick)
     }
 
+    /** A tap on the night clock: someone's up, so the photos come back for a while (another tap then opens the dashboard). */
+    private fun wakeFromNight() {
+        val awake = 15 * 60_000L
+        wokenUntil = SystemClock.elapsedRealtime() + awake
+        showNight(false)
+        main.postDelayed({ updateNight() }, awake + 100)
+        main.post(slideTick)
+    }
+
     /** The night clock over dimmed photos at a low backlight, or the normal slideshow. */
     private fun showNight(on: Boolean) {
         night = on
@@ -629,7 +638,7 @@ class HomeActivity : Activity() {
                 if (night || SystemClock.elapsedRealtime() < wokenUntil) {
                     // Wake from the night clock for one slide (a second share extends it), then go back to it
                     showNight(false)
-                    wokenUntil = SystemClock.elapsedRealtime() + config.slideSeconds * 1000L - 500
+                    wokenUntil = maxOf(wokenUntil, SystemClock.elapsedRealtime() + config.slideSeconds * 1000L - 500)
                     main.postDelayed({ updateNight() }, config.slideSeconds * 1000L - 400)
                 }
                 showSlide(bmp)
@@ -1008,6 +1017,7 @@ class HomeActivity : Activity() {
                 when {
                     diag.visibility == View.VISIBLE -> diag.visibility = View.GONE
                     dashboardVisible -> hideDashboard()
+                    night -> wakeFromNight()
                     else -> showDashboard()
                 }
                 return true
